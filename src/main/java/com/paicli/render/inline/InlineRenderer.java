@@ -189,6 +189,20 @@ public final class InlineRenderer implements Renderer {
     }
 
     @Override
+    public void beginActivity(String label, String detail, boolean cancelable) {
+        if (activityDisplay != null && !closed) {
+            activityDisplay.beginActivity(label, detail, cancelable);
+        }
+    }
+
+    @Override
+    public void updateActivity(String detail, int completed, int total) {
+        if (activityDisplay != null && !closed) {
+            activityDisplay.updateActivity(detail, completed, total);
+        }
+    }
+
+    @Override
     public void endActivity() {
         if (activityDisplay != null) {
             activityDisplay.end();
@@ -489,11 +503,17 @@ public final class InlineRenderer implements Renderer {
         }
         LineReader reader = activePrintAboveReader();
         if (reader != null) {
-            reader.printAbove(text);
+            // JLine 接收逻辑行分隔符。PrintStream.println 在 Windows 上会生成 CRLF，
+            // 直接传入会让异步输出的跨平台行为与 transcript 不一致。
+            reader.printAbove(normalizeLineEndings(text));
             return;
         }
         out.print(text);
         out.flush();
+    }
+
+    private static String normalizeLineEndings(String text) {
+        return text.replace("\r\n", "\n").replace('\r', '\n');
     }
 
     private static String joinLines(List<String> lines) {

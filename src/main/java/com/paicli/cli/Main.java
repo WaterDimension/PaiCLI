@@ -15,6 +15,9 @@ import com.paicli.hitl.HitlToolRegistry;
 import com.paicli.hitl.SwitchableHitlHandler;
 import com.paicli.hitl.RendererHitlHandler;
 import com.paicli.hitl.TerminalHitlHandler;
+import com.paicli.history.ConversationLedger;
+import com.paicli.harness.BetterHarnessOptions;
+import com.paicli.harness.BetterHarnessRunner;
 import com.paicli.llm.LlmClient;
 import com.paicli.llm.LlmClientFactory;
 import com.paicli.memory.LongTermMemory;
@@ -47,6 +50,14 @@ import com.paicli.snapshot.TurnSnapshot;
 import com.paicli.skill.SkillRegistry;
 import com.paicli.tool.ToolRegistry;
 import com.paicli.util.AnsiStyle;
+import com.paicli.util.TerminalMarkdownRenderer;
+import com.paicli.wechat.IlinkClient;
+import com.paicli.wechat.WechatAccount;
+import com.paicli.wechat.WechatAccountStore;
+import com.paicli.wechat.WechatCommandMain;
+import com.paicli.wechat.WechatLoginResult;
+import com.paicli.wechat.WechatMessageLoop;
+import com.paicli.wechat.WechatQrLogin;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.TerminalBuilder;
 import org.jline.terminal.Attributes;
@@ -78,6 +89,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
@@ -193,6 +205,14 @@ public class Main {
 
     public static void main(String[] args) {
         configureAwtForCli();
+        if (WechatCommandMain.isWechatCommand(args)) {
+            configureLogging();
+            int code = WechatCommandMain.run(args);
+            if (code != 0) {
+                System.exit(code);
+            }
+            return;
+        }
         if (isRuntimeServeCommand(args)) {
             configureLogging();
             startRuntimeApiAndBlock(args);
@@ -205,7 +225,7 @@ public class Main {
         LlmClient llmClient = LlmClientFactory.createFromConfig(config);
         if (llmClient == null) {
             System.err.println("❌ 错误: 未找到可用的 API Key");
-            System.err.println("请在 .env 文件中添加 GLM_API_KEY、DEEPSEEK_API_KEY、STEP_API_KEY、KIMI_API_KEY、FREELLMAPI_API_KEY 或 XFYUN_MAAS_API_KEY");
+            System.err.println("请在 .env 文件中添加 GLM_API_KEY、DEEPSEEK_API_KEY、HUNYUAN_API_KEY、STEP_API_KEY、KIMI_API_KEY、FREELLMAPI_API_KEY、XFYUN_MAAS_API_KEY 或 AGNES_API_KEY");
             System.exit(1);
         }
         AtomicReference<LlmClient> llmClientRef = new AtomicReference<>(llmClient);
@@ -273,7 +293,10 @@ public class Main {
                     startupNote = bootstrapResult.message();
                 }
                 mcpServerManager.loadConfiguredServers();
-                mcpServerManager.startAll(ui, mcpStartupWait());
+                // Browser MCP is expensive and has no value for ordinary local
+                // coding turns.  It remains fully available through /browser
+                // connect, which starts or restarts the configured server on demand.
+                mcpServerManager.startAll(ui, mcpStartupWait(), Set.of("chrome-devtools"));
                 Runtime.getRuntime().addShutdownHook(new Thread(mcpServerManager::close, "paicli-mcp-shutdown"));
             } catch (Exception e) {
                 startupNote = "MCP 初始化失败: " + e.getMessage();
@@ -300,13 +323,26 @@ public class Main {
             hitlToolRegistry.setSkillRegistry(skillRegistry);
             hitlToolRegistry.setSkillContextBuffer(skillContextBuffer);
 
+            ConversationLedger conversationLedger;
+            try {
+                conversationLedger = ConversationLedger.openDefault(home);
+            } catch (IOException e) {
+                conversationLedger = ConversationLedger.disabled();
+                startupNote = appendStartupNote(
+                        startupNote,
+                        "原始会话账本初始化失败: " + e.getMessage());
+            }
+
             Agent reactAgent = new Agent(llmClient, hitlToolRegistry);
+            reactAgent.setConversationLedger(conversationLedger);
             reactAgent.setExternalContextSupplier(mcpServerManager::resourceIndexForPrompt);
             reactAgent.setSkillRegistry(skillRegistry);
             reactAgent.setSkillContextBuffer(skillContextBuffer);
             DurableTaskManager taskManager = openTaskManager(llmClientRef);
             taskManager.start();
             Runtime.getRuntime().addShutdownHook(new Thread(taskManager::close, "paicli-task-shutdown"));
+            WechatRuntimeController wechatRuntime = new WechatRuntimeController(renderer);
+            Runtime.getRuntime().addShutdownHook(new Thread(wechatRuntime::stop, "paicli-wechat-shutdown"));
             renderer.updateStatus(statusInfo(reactAgent, mcpServerManager, skillRegistry, "idle"));
             StartupScreenInfo startupScreenInfo = startupScreenInfo(llmClient, mcpServerManager, skillRegistry, startupNote);
             if (renderer instanceof InlineRenderer inline) {
@@ -393,6 +429,7 @@ public class Main {
                     }
                     case EXIT -> {
                         ui.println("\n👋 再见!");
+                        wechatRuntime.stop();
                         renderer.close();
                         return;
                     }
@@ -546,14 +583,18 @@ public class Main {
                         if (selection == null || selection.isEmpty()) {
                             ui.println("🤖 当前模型: " + llmClient.getModelName() + " (" + llmClient.getProviderName() + ")");
                             ui.println("   GLM 明确模型：");
+                            ui.println("   /model glm-5.3-flash - 切换到 GLM-5.3-Flash");
                             ui.println("   /model glm-5.1       - 切换到 GLM-5.1");
                             ui.println("   /model glm-5v-turbo  - 切换到 GLM-5V-Turbo 多模态");
                             ui.println("   其它 provider 使用你配置里的具体模型：");
                             ui.println("   /model deepseek      - 切换到 DeepSeek（读取配置模型）");
+                            ui.println("   /model hunyuan       - 切换到混元（读取配置模型）");
+                            ui.println("   /model hy4-preview   - 切换到混元 Hy4 preview");
                             ui.println("   /model step          - 切换到 StepFun（读取配置模型）");
                             ui.println("   /model kimi          - 切换到 Kimi（读取配置模型）");
                             ui.println("   /model freellmapi    - 切换到本地 FreeLLMAPI（读取配置模型）");
-                            ui.println("   /model xfyun         - 切换到讯飞星辰 MaaS（读取配置模型）\n");
+                            ui.println("   /model xfyun         - 切换到讯飞星辰 MaaS（读取配置模型）");
+                            ui.println("   /model agnes         - 切换到 Agnes 2.0 Flash（读取配置模型）\n");
                         } else {
                             ModelSelection target = resolveModelSelection(selection);
                             if (target.explicitModel()) {
@@ -661,6 +702,10 @@ public class Main {
                                 hitlHandler));
                         continue;
                     }
+                    case WECHAT -> {
+                        ui.println(handleWechatCommand(command.payload(), lineReader, renderer, ui, wechatRuntime));
+                        continue;
+                    }
                     case TASK -> {
                         printMcpCommandResult(ui, TaskCommandFormatter.handle(taskManager, command.payload()));
                         continue;
@@ -689,6 +734,81 @@ public class Main {
                         ui.println(SkillCommandHandler.startupSummary(skillRegistry));
                         ui.println("✅ 下一轮 LLM 调用生效");
                         renderer.updateStatus(statusInfo(reactAgent, mcpServerManager, skillRegistry, "idle"));
+                        continue;
+                    }
+                    case BETTER_HARNESS -> {
+                        BetterHarnessOptions.ParseResult parsed =
+                                BetterHarnessOptions.parse(command.payload());
+                        if (!parsed.valid()) {
+                            ui.println("❌ " + parsed.error() + "\n");
+                            continue;
+                        }
+                        ui.println("🔎 Better Harness 开始审查当前项目\n");
+                        renderer.updateStatus(
+                                statusInfo(reactAgent, mcpServerManager, skillRegistry, "harness"));
+                        boolean activityPanel = renderer.supportsActivityPanel();
+                        if (activityPanel) {
+                            renderer.beginActivity(
+                                    "Better Harness",
+                                    "正在准备审计 · 按 ESC 可取消",
+                                    true);
+                        } else {
+                            ui.println("⏳ 0/5 · 正在准备审计 · 按 ESC 可取消");
+                        }
+                        AtomicReference<BetterHarnessRunner.RunResult> resultRef =
+                                new AtomicReference<>();
+                        String runStatus;
+                        try {
+                            BetterHarnessRunner runner = new BetterHarnessRunner(
+                                    llmClient,
+                                    Path.of(reactAgent.getToolRegistry().getProjectPath()),
+                                    reactAgent.getConversationLedger(),
+                                    skillRegistry);
+                            runStatus = runWithCancelSupport(
+                                    terminal,
+                                    ui,
+                                    () -> {
+                                        resultRef.set(runner.run(
+                                                parsed.options(),
+                                                event -> {
+                                                    String progress =
+                                                            formatBetterHarnessProgress(event);
+                                                    if (activityPanel) {
+                                                        renderer.updateActivity(
+                                                                event.message(),
+                                                                event.completed(),
+                                                                event.total());
+                                                    } else {
+                                                        ui.println("⏳ " + progress);
+                                                    }
+                                                }));
+                                        return "";
+                                    });
+                        } finally {
+                            if (activityPanel) {
+                                renderer.endActivity();
+                            }
+                            renderer.updateStatus(
+                                    statusInfo(reactAgent, mcpServerManager, skillRegistry, "idle"));
+                        }
+                        BetterHarnessRunner.RunResult result = resultRef.get();
+                        if (result == null) {
+                            ui.println(runStatus == null || runStatus.isBlank()
+                                    ? "❌ Better Harness 未生成报告\n"
+                                    : runStatus + "\n");
+                            continue;
+                        }
+                        ui.print(renderBetterHarnessMarkdown(
+                                result.reportMarkdown(),
+                                renderer.terminalColumns()));
+                        ui.println();
+                        if (result.durable()) {
+                            ui.println("✅ " + result.findingCount() + " 个 findings");
+                            ui.println("   Markdown: " + result.reportMarkdownPath());
+                            ui.println("   HTML: " + result.reportHtmlPath());
+                            ui.println("   JSON: " + result.findingsJsonPath());
+                            ui.println();
+                        }
                         continue;
                     }
                     case EXPORT -> {
@@ -791,7 +911,7 @@ public class Main {
                         planAgent.setExternalContextSupplier(mcpServerManager::resourceIndexForPrompt);
                         planAgent.setSkillRegistry(skillRegistry);
                         planAgent.setSkillContextBuffer(skillContextBuffer);
-                        return planAgent.run(taskInput);
+                        return planAgent.run(taskInput, submittedInput);
                     };
                 } else if (nextTaskUseTeamMode || command.type() == CliCommandParser.CommandType.SWITCH_TEAM) {
                     snapshotMode = "team";
@@ -800,11 +920,11 @@ public class Main {
                         AgentOrchestrator orchestrator = createTeamAgent(activeClient, reactAgent, ui);
                         orchestrator.setExternalContextSupplier(mcpServerManager::resourceIndexForPrompt);
                         orchestrator.setSkillSystem(skillRegistry, skillContextBuffer);
-                        return orchestrator.run(taskInput);
+                        return orchestrator.run(taskInput, submittedInput);
                     };
                 } else {
                     snapshotMode = "react";
-                    runTask = () -> reactAgent.run(taskInput);
+                    runTask = () -> reactAgent.run(taskInput, submittedInput);
                 }
                 SnapshotService snapshotService = reactAgent.getToolRegistry().getSnapshotService();
                 renderer.updateStatus(statusInfo(reactAgent, mcpServerManager, skillRegistry, snapshotMode));
@@ -822,6 +942,7 @@ public class Main {
                 }
             }
             ui.println("\n👋 再见!");
+            wechatRuntime.stop();
             renderer.close();
 
         } catch (IOException e) {
@@ -888,6 +1009,12 @@ public class Main {
         ToolRegistry registry = new ToolRegistry();
         registry.setProjectPath(Path.of(".").toAbsolutePath().normalize().toString());
         Agent agent = new Agent(llmClient, registry);
+        try {
+            agent.setConversationLedger(ConversationLedger.openDefault(
+                    Path.of(System.getProperty("user.home"))));
+        } catch (IOException ignored) {
+            // A background task should still run if its audit directory is temporarily unavailable.
+        }
         return agent.run(prompt);
     }
 
@@ -899,32 +1026,207 @@ public class Main {
         }
     }
 
+    private static String handleWechatCommand(String payload,
+                                              LineReader lineReader,
+                                              Renderer renderer,
+                                              PrintStream out,
+                                              WechatRuntimeController runtime) {
+        String action = payload == null || payload.isBlank() ? "start" : payload.trim().toLowerCase(Locale.ROOT);
+        try {
+            return switch (action) {
+                case "start", "on" -> {
+                    WechatAccount account = WechatAccountStore.createDefault()
+                            .loadLatest()
+                            .orElseGet(() -> setupWechatAccount(lineReader, renderer, out));
+                    yield runtime.start(account);
+                }
+                case "setup", "bind" -> {
+                    WechatAccount account = setupWechatAccount(lineReader, renderer, out);
+                    yield runtime.start(account);
+                }
+                case "status" -> runtime.status();
+                case "stop", "off" -> {
+                    runtime.stop();
+                    yield "微信通道已停止。";
+                }
+                case "restart" -> {
+                    runtime.stop();
+                    WechatAccount account = WechatAccountStore.createDefault()
+                            .loadLatest()
+                            .orElseGet(() -> setupWechatAccount(lineReader, renderer, out));
+                    yield runtime.start(account);
+                }
+                default -> """
+                        未知 /wechat 子命令: %s
+                        用法:
+                          /wechat          绑定并启动；已绑定时直接启动
+                          /wechat setup    重新扫码绑定并启动
+                          /wechat status   查看当前进程内微信通道状态
+                          /wechat stop     停止当前进程内微信通道
+                        """.formatted(action).trim();
+            };
+        } catch (UserInterruptException e) {
+            return "已取消微信通道操作。";
+        } catch (Exception e) {
+            return "微信通道操作失败: " + e.getMessage();
+        }
+    }
+
+    private static WechatAccount setupWechatAccount(LineReader lineReader, Renderer renderer, PrintStream out) {
+        try {
+            IlinkClient client = new IlinkClient();
+            WechatAccountStore store = WechatAccountStore.createDefault();
+            Path defaultWorkspace = Path.of(".").toAbsolutePath().normalize();
+            String workspace;
+            renderer.beforeInput();
+            try {
+                workspace = lineReader.readLine("请输入微信通道工作区 [" + defaultWorkspace + "]: ");
+            } finally {
+                renderer.afterInput();
+            }
+            if (workspace == null || workspace.isBlank()) {
+                workspace = defaultWorkspace.toString();
+            }
+
+            WechatQrLogin qr = client.startQrLogin("3");
+            out.println("请用目标微信扫描二维码：");
+            com.paicli.wechat.TerminalQrRenderer.print(out, qr.qrcodeUrl());
+            out.println("扫码失败时可打开链接：" + qr.qrcodeUrl());
+            out.println("等待扫码确认...");
+
+            WechatLoginResult login = waitWechatLogin(client, qr.qrcodeId(), Duration.ofMinutes(5));
+            if (!login.connected()) {
+                throw new IllegalStateException("扫码绑定未完成: " + login.message());
+            }
+            WechatAccount account = store.createAccount(
+                    login.token(),
+                    login.accountId(),
+                    login.baseUrl(),
+                    login.userId(),
+                    workspace);
+            store.save(account);
+            out.println("微信通道绑定完成");
+            out.println("账号: " + login.accountId());
+            out.println("工作区: " + workspace);
+            return account;
+        } catch (UserInterruptException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException(e.getMessage(), e);
+        }
+    }
+
+    private static WechatLoginResult waitWechatLogin(IlinkClient client, String qrcodeId, Duration timeout) throws Exception {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            WechatLoginResult result = client.pollQrStatus(qrcodeId);
+            if (result.connected() || result.expired()) {
+                return result;
+            }
+            Thread.sleep(3_000);
+        }
+        throw new IllegalStateException("等待扫码超时");
+    }
+
+    private static final class WechatRuntimeController {
+        private final Renderer renderer;
+        private WechatMessageLoop loop;
+        private Thread thread;
+        private WechatAccount account;
+
+        private WechatRuntimeController(Renderer renderer) {
+            this.renderer = renderer;
+        }
+
+        synchronized String start(WechatAccount account) {
+            if (isRunning()) {
+                return "微信通道已在运行，账号: " + this.account.accountId();
+            }
+            this.account = account;
+            this.loop = new WechatMessageLoop(new IlinkClient(), WechatAccountStore.createDefault(), account, renderer);
+            this.thread = new Thread(() -> {
+                try {
+                    loop.run();
+                } catch (Exception e) {
+                    System.err.println("微信通道已退出: " + e.getMessage());
+                }
+            }, "paicli-wechat-channel");
+            this.thread.setDaemon(true);
+            this.thread.start();
+            return "微信通道已启动，账号: " + account.accountId();
+        }
+
+        synchronized void stop() {
+            if (loop != null) {
+                loop.stop();
+            }
+            if (thread != null) {
+                thread.interrupt();
+            }
+            loop = null;
+            thread = null;
+        }
+
+        synchronized String status() {
+            if (isRunning()) {
+                return "微信通道运行中，账号: " + account.accountId()
+                        + "\n工作区: " + account.workspace();
+            }
+            return "微信通道未运行。输入 /wechat 启动。";
+        }
+
+        private boolean isRunning() {
+            return thread != null && thread.isAlive();
+        }
+    }
+
     static PlanExecuteAgent createPlanAgent(LlmClient llmClient, Agent reactAgent,
                                             PlanExecuteAgent.PlanReviewHandler reviewHandler) {
-        return new PlanExecuteAgent(
+        PlanExecuteAgent planAgent = new PlanExecuteAgent(
                 llmClient,
                 reactAgent.getToolRegistry(),
                 reactAgent.getMemoryManager(),
                 reviewHandler,
                 System.out
         );
+        planAgent.setConversationLedger(reactAgent.getConversationLedger());
+        return planAgent;
     }
 
     private static PlanExecuteAgent createPlanAgent(LlmClient llmClient, Agent reactAgent,
                                                     Terminal terminal, LineReader lineReader, PrintStream out) {
         out.println("📋 使用 Plan-and-Execute 模式\n");
-        return new PlanExecuteAgent(
+        PlanExecuteAgent planAgent = new PlanExecuteAgent(
                 llmClient,
                 reactAgent.getToolRegistry(),
                 reactAgent.getMemoryManager(),
                 createPlanReviewHandler(terminal, lineReader, out),
                 out
         );
+        planAgent.setConversationLedger(reactAgent.getConversationLedger());
+        return planAgent;
     }
 
     private static AgentOrchestrator createTeamAgent(LlmClient llmClient, Agent reactAgent, PrintStream out) {
         out.println("👥 使用 Multi-Agent 协作模式\n");
-        return new AgentOrchestrator(llmClient, reactAgent.getToolRegistry(), reactAgent.getMemoryManager(), out);
+        AgentOrchestrator orchestrator =
+                new AgentOrchestrator(llmClient, reactAgent.getToolRegistry(), reactAgent.getMemoryManager(), out);
+        orchestrator.setConversationLedger(reactAgent.getConversationLedger());
+        return orchestrator;
+    }
+
+    static String formatBetterHarnessProgress(BetterHarnessRunner.ProgressEvent event) {
+        if (event == null) {
+            return "0/0 · 等待进度";
+        }
+        return event.completed() + "/" + event.total() + " · " + event.message();
+    }
+
+    static String renderBetterHarnessMarkdown(String markdown, int terminalColumns) {
+        if (markdown == null || markdown.isBlank()) {
+            return "";
+        }
+        return TerminalMarkdownRenderer.render(markdown, terminalColumns);
     }
 
     private static String runWithCancelSupport(Terminal terminal, PrintStream out, Callable<String> task) {
@@ -1349,15 +1651,21 @@ public class Main {
     static List<SlashCommandHint> slashCommandHints() {
         return List.of(
                 new SlashCommandHint("/model", "/model", "查看当前模型"),
+                new SlashCommandHint("/model glm-5.3-flash", "/model glm-5.3-flash", "切换到 GLM-5.3-Flash"),
                 new SlashCommandHint("/model glm-5.1", "/model glm-5.1", "切换到 GLM-5.1"),
                 new SlashCommandHint("/model glm-5v-turbo", "/model glm-5v-turbo", "切换到 GLM-5V-Turbo 多模态"),
                 new SlashCommandHint("/model deepseek", "/model deepseek", "切换到 DeepSeek（读取配置模型）"),
+                new SlashCommandHint("/model hunyuan", "/model hunyuan", "切换到混元（读取配置模型）"),
+                new SlashCommandHint("/model hy4-preview", "/model hy4-preview", "切换到混元 Hy4 preview"),
                 new SlashCommandHint("/model step", "/model step", "切换到 StepFun（读取配置模型）"),
                 new SlashCommandHint("/model kimi", "/model kimi", "切换到 Kimi（读取配置模型）"),
                 new SlashCommandHint("/model freellmapi", "/model freellmapi", "切换到本地 FreeLLMAPI（读取配置模型）"),
                 new SlashCommandHint("/model xfyun", "/model xfyun", "切换到讯飞星辰 MaaS（读取配置模型）"),
+                new SlashCommandHint("/model agnes", "/model agnes", "切换到 Agnes 2.0 Flash（读取配置模型）"),
                 new SlashCommandHint("/config provider freellmapi ", "/config provider freellmapi <选项>", "配置本地 FreeLLMAPI provider"),
+                new SlashCommandHint("/config provider hunyuan ", "/config provider hunyuan <选项>", "配置混元 provider"),
                 new SlashCommandHint("/config provider xfyun ", "/config provider xfyun <选项>", "配置讯飞星辰 MaaS provider"),
+                new SlashCommandHint("/config provider agnes ", "/config provider agnes <选项>", "配置 Agnes provider"),
                 new SlashCommandHint("/plan", "/plan", "下一条任务使用 Plan-and-Execute 模式"),
                 new SlashCommandHint("/plan ", "/plan <任务内容>", "直接用计划模式执行这条任务"),
                 new SlashCommandHint("/team", "/team", "下一条任务使用 Multi-Agent 协作模式"),
@@ -1371,6 +1679,10 @@ public class Main {
                 new SlashCommandHint("/browser status", "/browser status", "查看浏览器会话状态"),
                 new SlashCommandHint("/browser tabs", "/browser tabs", "查看 shared 模式真实 Chrome tab"),
                 new SlashCommandHint("/browser disconnect", "/browser disconnect", "切回 isolated 浏览器模式"),
+                new SlashCommandHint("/wechat", "/wechat", "扫码绑定并启动微信 iLink 通道"),
+                new SlashCommandHint("/wechat setup", "/wechat setup", "重新扫码绑定并启动微信通道"),
+                new SlashCommandHint("/wechat status", "/wechat status", "查看微信通道状态"),
+                new SlashCommandHint("/wechat stop", "/wechat stop", "停止当前进程内微信通道"),
                 new SlashCommandHint("/task", "/task", "查看后台任务列表"),
                 new SlashCommandHint("/task add ", "/task add <任务内容>", "提交后台任务"),
                 new SlashCommandHint("/task cancel ", "/task cancel <task_id>", "取消后台任务"),
@@ -1412,6 +1724,10 @@ public class Main {
                 new SlashCommandHint("/skill on ", "/skill on <name>", "启用 skill"),
                 new SlashCommandHint("/skill off ", "/skill off <name>", "禁用 skill"),
                 new SlashCommandHint("/skill reload", "/skill reload", "重新扫描 skill 目录"),
+                new SlashCommandHint("/better-harness", "/better-harness", "审查当前项目的 AI 编码工作流"),
+                new SlashCommandHint("/better-harness quick", "/better-harness quick", "快速生成 Better Harness 报告"),
+                new SlashCommandHint("/better-harness normal", "/better-harness normal", "完整生成 Better Harness 报告"),
+                new SlashCommandHint("/better-harness --inline", "/better-harness --inline", "只在终端输出，不写报告文件"),
                 new SlashCommandHint("/export", "/export", "导出当前会话对话记录为 Markdown"),
                 new SlashCommandHint("/exit", "/exit", "退出 PaiCLI"),
                 new SlashCommandHint("/quit", "/quit", "退出 PaiCLI")
@@ -1525,7 +1841,7 @@ public class Main {
             return;
         }
         String hint = switch (selected) {
-            case 0, 1 -> "💡 GLM: /model glm-5.1 / /model glm-5v-turbo；其它: /model deepseek|step|kimi|freellmapi|xfyun 读取配置模型";
+            case 0, 1 -> "💡 GLM: /model glm-5.3-flash / /model glm-5.1 / /model glm-5v-turbo；其它: /model deepseek|hunyuan|step|kimi|freellmapi|xfyun|agnes 读取配置模型";
             case 2 -> "💡 切换 HITL: /hitl on / /hitl off";
             case 3 -> "💡 管理 Skill: /skill list / /skill on <name> / /skill off <name>";
             case 4 -> "💡 切换渲染器（重启后生效）: PAICLI_RENDERER=inline|lanterna|plain";
@@ -1640,10 +1956,14 @@ public class Main {
                 用法:
                   /config provider freellmapi --base-url http://localhost:5173/v1 --api-key <key> --model auto
                   /config provider freellmapi --model qwen/qwen3-coder:free --default
+                  /config provider hunyuan --base-url https://tokenhub.tencentmaas.com/v1 --api-key <key> --model hy4-preview --default
                   /config provider xfyun --base-url https://maas-api.cn-huabei-1.xf-yun.com/v2 --api-key <key> --model Qwen3.6-35B-A3B --default
                   /config provider xfyun --lora-id <resourceId>
+                  /config provider agnes --api-key <key> --model agnes-2.0-flash --default
                   /model freellmapi
+                  /model hunyuan
                   /model xfyun
+                  /model agnes
                 """.stripTrailing();
     }
 
@@ -1700,15 +2020,17 @@ public class Main {
         String provider = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
         return switch (provider) {
             case "stepfun", "step-fun" -> "step";
+            case "hy4", "hy4-preview", "tokenhub", "tencent-hunyuan", "tencent_hunyuan" -> "hunyuan";
             case "moonshot", "moonshotai", "moonshot-ai" -> "kimi";
             case "free-llm-api", "free_llm_api", "freellm", "free-llm" -> "freellmapi";
             case "xfyun-maas", "xfyun_maas", "iflytek", "iflytek-maas", "iflytek_maas", "maas" -> "xfyun";
+            case "agnes-ai", "agnes_ai", "sapiens", "sapiens-ai", "sapiens_ai" -> "agnes";
             default -> provider;
         };
     }
 
     private static boolean isSupportedProvider(String provider) {
-        return List.of("glm", "deepseek", "step", "kimi", "freellmapi", "xfyun").contains(provider);
+        return List.of("glm", "deepseek", "hunyuan", "step", "kimi", "freellmapi", "xfyun", "agnes").contains(provider);
     }
 
     private static String maskSecret(String value) {
@@ -2571,12 +2893,17 @@ public class Main {
         return switch (normalized) {
             case "glm" -> new ModelSelection("glm", "glm-5.1", true);
             case "deepseek" -> new ModelSelection("deepseek", null, false);
+            case "hunyuan", "hy4", "tokenhub", "tencent-hunyuan", "tencent_hunyuan" ->
+                    new ModelSelection("hunyuan", null, false);
+            case "hy4-preview" -> new ModelSelection("hunyuan", value, true);
             case "step", "stepfun", "step-fun" -> new ModelSelection("step", null, false);
             case "kimi", "moonshot", "moonshotai", "moonshot-ai" -> new ModelSelection("kimi", null, false);
             case "freellmapi", "free-llm-api", "free_llm_api", "freellm", "free-llm" ->
                     new ModelSelection("freellmapi", null, false);
             case "xfyun", "xfyun-maas", "xfyun_maas", "iflytek", "iflytek-maas", "iflytek_maas", "maas" ->
                     new ModelSelection("xfyun", null, false);
+            case "agnes", "agnes-ai", "agnes_ai", "sapiens", "sapiens-ai", "sapiens_ai" ->
+                    new ModelSelection("agnes", null, false);
             default -> {
                 if (normalized.startsWith("glm-")) {
                     yield new ModelSelection("glm", value, true);
@@ -2584,11 +2911,17 @@ public class Main {
                 if (normalized.startsWith("deepseek")) {
                     yield new ModelSelection("deepseek", value, true);
                 }
+                if (normalized.startsWith("hy4-") || normalized.startsWith("hunyuan-")) {
+                    yield new ModelSelection("hunyuan", value, true);
+                }
                 if (normalized.startsWith("step")) {
                     yield new ModelSelection("step", value, true);
                 }
                 if (normalized.startsWith("kimi-") || normalized.startsWith("moonshot-")) {
                     yield new ModelSelection("kimi", value, true);
+                }
+                if (normalized.startsWith("agnes-")) {
+                    yield new ModelSelection("agnes", value, true);
                 }
                 yield new ModelSelection(normalized, null, false);
             }

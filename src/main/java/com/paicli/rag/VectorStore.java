@@ -4,9 +4,13 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
+import java.time.Instant;
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 
 /**
  * SQLite 向量存储 + 代码关系图谱持久化
@@ -18,6 +22,8 @@ public class VectorStore implements AutoCloseable {
     private static final ObjectMapper mapper = new ObjectMapper();
     private final Connection connection;
     private final String projectPath;
+    private volatile List<IndexedVector> inMemoryIndex;
+    private volatile boolean inMemoryIndexDisabled;
 
     public VectorStore(String projectPath) throws SQLException {
         this.projectPath = projectPath;
@@ -61,6 +67,18 @@ public class VectorStore implements AutoCloseable {
                 )
                 """;
 
+        String createManifest = """
+                CREATE TABLE IF NOT EXISTS code_file_manifest (
+                    project_path TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    embedding_key TEXT NOT NULL,
+                    chunker_version TEXT NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (project_path, file_path)
+                )
+                """;
+
         // 索引加速查询
         String createIdxProject = "CREATE INDEX IF NOT EXISTS idx_project ON code_chunks(project_path)";
         String createIdxFile = "CREATE INDEX IF NOT EXISTS idx_file ON code_chunks(file_path)";
@@ -72,6 +90,7 @@ public class VectorStore implements AutoCloseable {
         try (Statement stmt = connection.createStatement()) {
             stmt.execute(createChunks);
             stmt.execute(createRelations);
+            stmt.execute(createManifest);
             stmt.execute(createIdxProject);
             stmt.execute(createIdxFile);
             stmt.execute(createIdxType);
@@ -87,12 +106,111 @@ public class VectorStore implements AutoCloseable {
     public void clearProject() throws SQLException {
         String deleteChunks = "DELETE FROM code_chunks WHERE project_path = ?";
         String deleteRelations = "DELETE FROM code_relations WHERE project_path = ?";
+        String deleteManifest = "DELETE FROM code_file_manifest WHERE project_path = ?";
         try (PreparedStatement ps1 = connection.prepareStatement(deleteChunks);
-             PreparedStatement ps2 = connection.prepareStatement(deleteRelations)) {
+             PreparedStatement ps2 = connection.prepareStatement(deleteRelations);
+             PreparedStatement ps3 = connection.prepareStatement(deleteManifest)) {
             ps1.setString(1, projectPath);
             ps2.setString(1, projectPath);
+            ps3.setString(1, projectPath);
             ps1.executeUpdate();
             ps2.executeUpdate();
+            ps3.executeUpdate();
+        }
+        invalidateInMemoryIndex();
+    }
+
+    public boolean isFileCurrent(String filePath, String contentHash, String embeddingKey,
+                                 String chunkerVersion) throws SQLException {
+        String sql = """
+                SELECT 1 FROM code_file_manifest
+                WHERE project_path = ? AND file_path = ? AND content_hash = ?
+                  AND embedding_key = ? AND chunker_version = ?
+                """;
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, projectPath);
+            ps.setString(2, filePath);
+            ps.setString(3, contentHash);
+            ps.setString(4, embeddingKey);
+            ps.setString(5, chunkerVersion);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    public void replaceFile(String filePath,
+                            List<CodeChunkEntry> chunks,
+                            List<CodeRelation> relations,
+                            String contentHash,
+                            String embeddingKey,
+                            String chunkerVersion) throws SQLException {
+        String deleteChunks = "DELETE FROM code_chunks WHERE project_path = ? AND file_path = ?";
+        String deleteRelations = "DELETE FROM code_relations WHERE project_path = ? AND from_file = ?";
+        String deleteManifest = "DELETE FROM code_file_manifest WHERE project_path = ? AND file_path = ?";
+        boolean autoCommit = connection.getAutoCommit();
+        connection.setAutoCommit(false);
+        try (PreparedStatement ps1 = connection.prepareStatement(deleteChunks);
+             PreparedStatement ps2 = connection.prepareStatement(deleteRelations);
+             PreparedStatement ps3 = connection.prepareStatement(deleteManifest)) {
+            ps1.setString(1, projectPath);
+            ps1.setString(2, filePath);
+            ps2.setString(1, projectPath);
+            ps2.setString(2, filePath);
+            ps3.setString(1, projectPath);
+            ps3.setString(2, filePath);
+            ps1.executeUpdate();
+            ps2.executeUpdate();
+            ps3.executeUpdate();
+            if (contentHash != null && !contentHash.isBlank()) {
+                insertChunksInternal(chunks == null ? List.of() : chunks);
+                insertRelationsInternal(relations == null ? List.of() : relations);
+                String insertManifest = """
+                        INSERT INTO code_file_manifest
+                            (project_path, file_path, content_hash, embedding_key, chunker_version, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """;
+                try (PreparedStatement ps = connection.prepareStatement(insertManifest)) {
+                    ps.setString(1, projectPath);
+                    ps.setString(2, filePath);
+                    ps.setString(3, contentHash);
+                    ps.setString(4, embeddingKey);
+                    ps.setString(5, chunkerVersion);
+                    ps.setString(6, Instant.now().toString());
+                    ps.executeUpdate();
+                }
+            }
+            connection.commit();
+            invalidateInMemoryIndex();
+        } catch (SQLException e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            connection.setAutoCommit(autoCommit);
+        }
+    }
+
+    public void removeMissingFiles(Collection<String> currentFiles) throws SQLException {
+        String select = """
+                SELECT file_path FROM code_file_manifest WHERE project_path = ?
+                UNION
+                SELECT file_path FROM code_chunks WHERE project_path = ?
+                """;
+        List<String> stale = new ArrayList<>();
+        try (PreparedStatement ps = connection.prepareStatement(select)) {
+            ps.setString(1, projectPath);
+            ps.setString(2, projectPath);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String file = rs.getString(1);
+                    if (currentFiles == null || !currentFiles.contains(file)) {
+                        stale.add(file);
+                    }
+                }
+            }
+        }
+        for (String file : stale) {
+            replaceFile(file, List.of(), List.of(), "", "", "");
         }
     }
 
@@ -100,12 +218,25 @@ public class VectorStore implements AutoCloseable {
      * 批量插入代码块（事务保护）
      */
     public void insertChunks(List<CodeChunkEntry> entries) throws SQLException {
+        boolean autoCommit = connection.getAutoCommit();
+        connection.setAutoCommit(false);
+        try {
+            insertChunksInternal(entries);
+            connection.commit();
+            invalidateInMemoryIndex();
+        } catch (SQLException e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            connection.setAutoCommit(autoCommit);
+        }
+    }
+
+    private void insertChunksInternal(List<CodeChunkEntry> entries) throws SQLException {
         String sql = """
                 INSERT INTO code_chunks (project_path, file_path, chunk_type, name, content, embedding_json)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """;
-        boolean autoCommit = connection.getAutoCommit();
-        connection.setAutoCommit(false);
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             for (CodeChunkEntry entry : entries) {
                 ps.setString(1, projectPath);
@@ -117,6 +248,17 @@ public class VectorStore implements AutoCloseable {
                 ps.addBatch();
             }
             ps.executeBatch();
+        }
+    }
+
+    /**
+     * 批量插入代码关系（事务保护）
+     */
+    public void insertRelations(List<CodeRelation> relations) throws SQLException {
+        boolean autoCommit = connection.getAutoCommit();
+        connection.setAutoCommit(false);
+        try {
+            insertRelationsInternal(relations);
             connection.commit();
         } catch (SQLException e) {
             connection.rollback();
@@ -126,16 +268,11 @@ public class VectorStore implements AutoCloseable {
         }
     }
 
-    /**
-     * 批量插入代码关系（事务保护）
-     */
-    public void insertRelations(List<CodeRelation> relations) throws SQLException {
+    private void insertRelationsInternal(List<CodeRelation> relations) throws SQLException {
         String sql = """
                 INSERT INTO code_relations (project_path, from_file, from_name, to_file, to_name, relation_type)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """;
-        boolean autoCommit = connection.getAutoCommit();
-        connection.setAutoCommit(false);
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             for (CodeRelation rel : relations) {
                 ps.setString(1, projectPath);
@@ -147,12 +284,6 @@ public class VectorStore implements AutoCloseable {
                 ps.addBatch();
             }
             ps.executeBatch();
-            connection.commit();
-        } catch (SQLException e) {
-            connection.rollback();
-            throw e;
-        } finally {
-            connection.setAutoCommit(autoCommit);
         }
     }
 
@@ -160,8 +291,17 @@ public class VectorStore implements AutoCloseable {
      * 语义检索：根据查询向量返回最相似的 TopK 代码块
      */
     public List<SearchResult> search(float[] queryEmbedding, int topK) throws SQLException {
+        if (queryEmbedding == null || queryEmbedding.length == 0 || topK <= 0) {
+            return List.of();
+        }
+        List<IndexedVector> cached = loadInMemoryIndexIfEligible();
+        if (cached != null) {
+            return searchCached(cached, queryEmbedding, topK);
+        }
+
         String sql = "SELECT file_path, chunk_type, name, content, embedding_json FROM code_chunks WHERE project_path = ?";
-        List<SearchResult> candidates = new ArrayList<>();
+        PriorityQueue<SearchResult> top = new PriorityQueue<>(
+                Comparator.comparingDouble(SearchResult::similarity));
 
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, projectPath);
@@ -173,20 +313,120 @@ public class VectorStore implements AutoCloseable {
                     }
                     float[] embedding = jsonToEmbedding(embeddingJson);
                     double similarity = cosineSimilarity(queryEmbedding, embedding);
-                    candidates.add(new SearchResult(
+                    SearchResult candidate = new SearchResult(
                             rs.getString("file_path"),
                             rs.getString("chunk_type"),
                             rs.getString("name"),
                             rs.getString("content"),
                             similarity
-                    ));
+                    );
+                    top.offer(candidate);
+                    if (top.size() > topK) {
+                        top.poll();
+                    }
+                }
+            }
+        }
+        List<SearchResult> result = new ArrayList<>(top);
+        result.sort((a, b) -> Double.compare(b.similarity(), a.similarity()));
+        return result;
+    }
+
+    private List<IndexedVector> loadInMemoryIndexIfEligible() throws SQLException {
+        if (inMemoryIndexDisabled) {
+            return null;
+        }
+        List<IndexedVector> cached = inMemoryIndex;
+        if (cached != null) {
+            return cached;
+        }
+        int maxChunks = readMaxInMemoryChunks();
+        try (PreparedStatement count = connection.prepareStatement(
+                "SELECT COUNT(*) FROM code_chunks WHERE project_path = ?")) {
+            count.setString(1, projectPath);
+            try (ResultSet rs = count.executeQuery()) {
+                if (!rs.next() || rs.getInt(1) > maxChunks) {
+                    inMemoryIndexDisabled = true;
+                    return null;
                 }
             }
         }
 
-        // 按相似度降序排序，取 TopK
-        candidates.sort((a, b) -> Double.compare(b.similarity(), a.similarity()));
-        return candidates.size() > topK ? new ArrayList<>(candidates.subList(0, topK)) : candidates;
+        List<IndexedVector> built = new ArrayList<>();
+        String sql = "SELECT file_path, chunk_type, name, content, embedding_json "
+                + "FROM code_chunks WHERE project_path = ?";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setString(1, projectPath);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String json = rs.getString("embedding_json");
+                    if (json == null || json.isEmpty()) {
+                        continue;
+                    }
+                    float[] vector = jsonToEmbedding(json);
+                    built.add(new IndexedVector(
+                            new SearchResult(rs.getString("file_path"), rs.getString("chunk_type"),
+                                    rs.getString("name"), rs.getString("content"), 0.0),
+                            vector,
+                            norm(vector)));
+                }
+            }
+        }
+        inMemoryIndex = List.copyOf(built);
+        return inMemoryIndex;
+    }
+
+    private List<SearchResult> searchCached(List<IndexedVector> index, float[] query, int topK) {
+        double queryNorm = norm(query);
+        if (queryNorm == 0.0) {
+            return List.of();
+        }
+        PriorityQueue<SearchResult> top = new PriorityQueue<>(
+                Comparator.comparingDouble(SearchResult::similarity));
+        for (IndexedVector entry : index) {
+            if (entry.norm() == 0.0 || entry.vector().length != query.length) {
+                continue;
+            }
+            double dot = 0.0;
+            for (int i = 0; i < query.length; i++) {
+                dot += query[i] * entry.vector()[i];
+            }
+            SearchResult base = entry.result();
+            SearchResult candidate = new SearchResult(base.filePath(), base.chunkType(), base.name(),
+                    base.content(), dot / (queryNorm * entry.norm()));
+            top.offer(candidate);
+            if (top.size() > topK) {
+                top.poll();
+            }
+        }
+        List<SearchResult> result = new ArrayList<>(top);
+        result.sort((a, b) -> Double.compare(b.similarity(), a.similarity()));
+        return result;
+    }
+
+    private void invalidateInMemoryIndex() {
+        inMemoryIndex = null;
+        inMemoryIndexDisabled = false;
+    }
+
+    private static int readMaxInMemoryChunks() {
+        String raw = System.getProperty("paicli.rag.max.in-memory-chunks", "10000");
+        try {
+            return Math.max(0, Integer.parseInt(raw.trim()));
+        } catch (NumberFormatException e) {
+            return 10_000;
+        }
+    }
+
+    private static double norm(float[] vector) {
+        double value = 0.0;
+        for (float item : vector) {
+            value += item * item;
+        }
+        return Math.sqrt(value);
+    }
+
+    private record IndexedVector(SearchResult result, float[] vector, double norm) {
     }
 
     /**

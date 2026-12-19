@@ -1,0 +1,17 @@
+
+The following files have been resolved:
+   com.fasterxml.jackson.core:jackson-databind:jar:2.16.0:compile[36m -- module com.fasterxml.jackson.databind[m
+   com.squareup.okhttp3:okhttp:jar:4.12.0:compile[36m -- module okhttp3[0;1m [auto][m
+   ch.qos.logback:logback-classic:jar:1.5.18:compile[36m -- module ch.qos.logback.classic[m
+   org.junit.jupiter:junit-jupiter:jar:5.10.2:test[36m -- module org.junit.jupiter[m
+   org.jline:jline:jar:jdk11:4.0.0:compile[36m -- module org.jline[0;1m [auto][m
+   com.google.zxing:core:jar:3.5.3:compile[36m -- module com.google.zxing[0;1m [auto][m
+   com.huaban:jieba-analysis:jar:1.0.2:compile[36m -- module jieba.analysis[0;1;33m (auto)[m
+   org.xerial:sqlite-jdbc:jar:3.49.1.0:compile[36m -- module org.xerial.sqlitejdbc[m
+   com.github.javaparser:javaparser-core:jar:3.28.0:compile[36m -- module com.github.javaparser.core[0;1m [auto][m
+   org.eclipse.jgit:org.eclipse.jgit:jar:7.6.0.202603022253-r:compile[36m -- module org.eclipse.jgit[0;1m [auto][m
+   org.jsoup:jsoup:jar:1.18.1:compile[36m -- module org.jsoup[m
+   com.squareup.okhttp3:mockwebserver:jar:4.12.0:test[36m -- module okhttp3.mockwebserver[0;1m [auto][m
+   org.mockito:mockito-core:jar:5.11.0:test[36m -- module org.mockito[0;1m [auto][m
+   com.googlecode.lanterna:lanterna:jar:3.1.3:compile[36m -- module com.googlecode.lanterna[m
+

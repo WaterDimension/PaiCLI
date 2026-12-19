@@ -1,6 +1,7 @@
 package com.paicli.config;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 
@@ -31,6 +32,8 @@ public class PaiCliConfig {
         private String loraId;
         private double temperature = 0.7;  // 默认温度
         private int maxTokens = 8192;      // 默认最大 token 数
+        private transient boolean temperatureConfigured;
+        private transient boolean maxTokensConfigured;
 
         public ProviderConfig() {}
 
@@ -49,15 +52,31 @@ public class PaiCliConfig {
         public String getLoraId() { return loraId; }
         public void setLoraId(String loraId) { this.loraId = loraId; }
         public double getTemperature() { return temperature; }
-        public void setTemperature(double temperature) { this.temperature = temperature; }
+        public void setTemperature(double temperature) {
+            this.temperature = temperature;
+            this.temperatureConfigured = true;
+        }
         public int getMaxTokens() { return maxTokens; }
-        public void setMaxTokens(int maxTokens) { this.maxTokens = maxTokens; }
+        public void setMaxTokens(int maxTokens) {
+            this.maxTokens = maxTokens;
+            this.maxTokensConfigured = true;
+        }
+
+        @JsonIgnore
+        public boolean hasExplicitTemperature() { return temperatureConfigured; }
+
+        @JsonIgnore
+        public boolean hasExplicitMaxTokens() { return maxTokensConfigured; }
     }
 
     public String getDefaultProvider() { return defaultProvider; }
     public void setDefaultProvider(String defaultProvider) { this.defaultProvider = defaultProvider; }
     public Map<String, ProviderConfig> getProviders() { return providers; }
     public void setProviders(Map<String, ProviderConfig> providers) { this.providers = providers; }
+
+    public ProviderConfig getProviderConfig(String provider) {
+        return provider == null || providers == null ? null : providers.get(provider);
+    }
 
     public String getApiKey(String provider) {
         ProviderConfig providerConfig = providers.get(provider);
@@ -115,6 +134,7 @@ public class PaiCliConfig {
         String envKey = switch (provider.toLowerCase()) {
             case "glm" -> "GLM_MODEL";
             case "deepseek" -> "DEEPSEEK_MODEL";
+            case "hunyuan" -> "HUNYUAN_MODEL";
             case "kimi" -> "KIMI_MODEL";
             case "freellmapi" -> "FREELLMAPI_MODEL";
             case "xfyun" -> "XFYUN_MAAS_MODEL";
@@ -160,6 +180,7 @@ public class PaiCliConfig {
         String envKey = switch (provider.toLowerCase()) {
             case "glm" -> "GLM_API_KEY";
             case "deepseek" -> "DEEPSEEK_API_KEY";
+            case "hunyuan" -> "HUNYUAN_API_KEY";
             case "step" -> "STEP_API_KEY";
             case "kimi" -> "KIMI_API_KEY";
             case "freellmapi" -> "FREELLMAPI_API_KEY";
@@ -205,6 +226,7 @@ public class PaiCliConfig {
     private static String loadBaseUrlFromEnv(String provider) {
         String envKey = switch (provider.toLowerCase()) {
             case "step" -> "STEP_BASE_URL";
+            case "hunyuan" -> "HUNYUAN_BASE_URL";
             case "kimi" -> "KIMI_BASE_URL";
             case "freellmapi" -> "FREELLMAPI_BASE_URL";
             case "xfyun" -> "XFYUN_MAAS_BASE_URL";

@@ -2,10 +2,11 @@ package com.paicli.agent;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.paicli.history.ConversationLedger;
 import com.paicli.llm.LlmClient;
 import com.paicli.llm.LlmTraceLogger;
 import com.paicli.lsp.LspDiagnosticReport;
-import com.paicli.memory.ConversationHistoryCompactor;
+import com.paicli.memory.AutoCompactionManager;
 import com.paicli.context.ContextProfile;
 import com.paicli.prompt.PromptAssembler;
 import com.paicli.prompt.PromptContext;
@@ -17,6 +18,7 @@ import com.paicli.skill.SkillRegistry;
 import com.paicli.tool.ToolRegistry;
 import com.paicli.tool.ToolRegistry.ToolExecutionResult;
 import com.paicli.tool.ToolRegistry.ToolInvocation;
+import com.paicli.tool.TurnToolPolicy;
 import com.paicli.util.AnsiStyle;
 import com.paicli.util.TerminalMarkdownRenderer;
 import com.paicli.image.ImageReferenceParser;
@@ -30,6 +32,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -50,7 +53,9 @@ public class SubAgent {
     private Supplier<String> externalContextSupplier = () -> "";
     private SkillRegistry skillRegistry;
     private SkillContextBuffer skillContextBuffer;
-    private final ConversationHistoryCompactor historyCompactor;
+    private final AutoCompactionManager autoCompactionManager;
+    private ConversationLedger conversationLedger = ConversationLedger.disabled();
+    private TurnToolPolicy turnToolPolicy;
     private final PromptAssembler promptAssembler = PromptAssembler.createDefault();
 
     public SubAgent(String name, AgentRole role, LlmClient llmClient, ToolRegistry toolRegistry) {
@@ -60,8 +65,8 @@ public class SubAgent {
         this.toolRegistry = toolRegistry;
         this.toolRegistry.setCurrentModel(llmClient.getProviderName(), llmClient.getModelName());
         this.conversationHistory = new ArrayList<>();
-        this.historyCompactor = new ConversationHistoryCompactor(llmClient);
-        this.conversationHistory.add(LlmClient.Message.system(getSystemPrompt()));  // 立即放入 system prompt到短期记忆
+        this.autoCompactionManager = new AutoCompactionManager(llmClient);
+        this.conversationHistory.add(LlmClient.Message.system(getSystemPrompt()));
     }
 
     public void setExternalContextSupplier(Supplier<String> externalContextSupplier) {
@@ -78,9 +83,26 @@ public class SubAgent {
         this.skillContextBuffer = skillContextBuffer;
     }
 
+    public void setConversationLedger(ConversationLedger conversationLedger) {
+        ConversationLedger next = conversationLedger == null
+                ? ConversationLedger.disabled()
+                : conversationLedger;
+        if (this.conversationLedger == next) {
+            return;
+        }
+        this.conversationLedger = next;
+        if (!conversationHistory.isEmpty()) {
+            this.conversationLedger.appendMessage(
+                    "team", name, "session_attach", conversationHistory.get(0));
+        }
+    }
+
+    public void setTurnToolPolicy(TurnToolPolicy turnToolPolicy) {
+        this.turnToolPolicy = turnToolPolicy;
+    }
+
     /**
      * 根据角色获取系统提示词
-     * @return 
      */
     private String getSystemPrompt() {
         return promptAssembler.assemble(promptMode(), PromptContext.builder()
@@ -91,8 +113,6 @@ public class SubAgent {
                 .build());
     }
 
-    // 使用当前类的实例 this.role 来获取对应的 PromptMode
-    // 这样可以确保每个 SubAgent 都有自己独立的系统提示词和对话历史，
     private PromptMode promptMode() {
         return switch (role) {
             case PLANNER -> PromptMode.TEAM_PLANNER;
@@ -102,13 +122,25 @@ public class SubAgent {
     }
 
     private void maybeCompactHistory(PrintStream out) {
-        if (historyCompactor == null) return;
         ContextProfile profile = toolRegistry == null ? null : toolRegistry.getContextProfile();
         if (profile == null) return;
+        int beforeMessages = conversationHistory.size();
         try {
-            boolean compacted = historyCompactor.compactIfNeeded(conversationHistory, profile.compressionTriggerTokens());
-            if (compacted && out != null) {
-                out.println("📦 [" + name + "] 上下文接近窗口上限，已把早期对话压缩为摘要后继续。");
+            AutoCompactionManager.Result result = autoCompactionManager.compactIfNeeded(
+                    conversationHistory, profile.compressionTriggerTokens());
+            if (result.compacted()) {
+                conversationLedger.appendEvent(
+                        "compaction",
+                        "team",
+                        name,
+                        "automatic",
+                        Map.of(
+                                "beforeMessages", beforeMessages,
+                                "afterMessages", conversationHistory.size(),
+                                "strategy", result.strategy().name().toLowerCase()));
+                if (out != null) {
+                    out.println("📦 [" + name + "] 上下文接近窗口上限，已把早期对话压缩为摘要后继续。");
+                }
             }
         } catch (Exception e) {
             log.warn("[{}] conversationHistory compaction failed", name, e);
@@ -136,7 +168,10 @@ public class SubAgent {
 
     private void refreshSystemPrompt() {
         if (!conversationHistory.isEmpty()) {
-            conversationHistory.set(0, LlmClient.Message.system(getSystemPrompt()));
+            LlmClient.Message systemMessage = LlmClient.Message.system(getSystemPrompt());
+            conversationHistory.set(0, systemMessage);
+            conversationLedger.appendMessage(
+                    "team", name, "system_prompt_refresh", systemMessage);
         }
     }
 
@@ -170,98 +205,168 @@ public class SubAgent {
     }
 
     /**
-     * 一个 ReAct 循环 （Reasoning + Acting），是子代理独立执行任务的核心
      * 执行任务并将流式输出写入指定 PrintStream。并发执行时为每个步骤传入独立的 PrintStream，
      * 避免多个 Agent 同时写入 System.out 造成输出交错。
      */
     public AgentMessage execute(AgentMessage task, PrintStream out) {
+        TurnToolPolicy activeToolPolicy = turnToolPolicy == null
+                ? TurnToolPolicy.forExplicitTask(
+                        task.content(),
+                        toolRegistry.isSharedBrowserSession(),
+                        toolRegistry.hasAgentOwnedCurrentBrowserPage())
+                : turnToolPolicy.fork();
+        try {
+            return executeWithPolicy(task, out, activeToolPolicy);
+        } finally {
+            activeToolPolicy.releaseBrowserLease();
+        }
+    }
+
+    /** Caller-owned branch policy; the same instance may span reviewer retries. */
+    AgentMessage executeWithPolicy(AgentMessage task, PrintStream out,
+                                   TurnToolPolicy activeToolPolicy) {
         log.info("[{}] executing task from {}: type={}", name, task.fromAgent(), task.type());
-        pruneHistoricalImagePayloads();   // ① 清理历史对话中的图片 base64 数据
-        refreshSystemPrompt();           // ② 刷新系统提示词（反映最新 skill/MCP/external context 状态）
-        String taskContent = prependSkillBodies(task.content());  // ③ 把已加载的技能内容前置到任务前面
+        Objects.requireNonNull(activeToolPolicy, "activeToolPolicy");
+        pruneHistoricalImagePayloads();
+        refreshSystemPrompt();
+        String taskContent = prependSkillBodies(task.content());
 
         // 将任务注入对话
-        conversationHistory.add(ImageReferenceParser.userMessage(  //初始化时已经根据role注入system prompt
+        appendConversationMessage(ImageReferenceParser.userMessage(
                 taskContent,
-                Path.of(toolRegistry.getProjectPath())));  // ④ 将任务转成 user message 加入对话历史
+                Path.of(toolRegistry.getProjectPath())), "task_input");
 
-        // ⑤ 初始化流渲染器，准备接收 LLM 输出
         SubAgentStreamRenderer streamRenderer = new SubAgentStreamRenderer(name, role, out);
 
-        // 预算控制器，跟踪本轮用了多少 token、多少轮迭代。防止子代理无限循环。
         AgentBudget budget = AgentBudget.fromLlmClient(llmClient);
 
-        // 与 Agent.java 对称：主退出条件 = LLM 自决，budget 仅在 token / 停滞 / 硬轮数兜底。
-        while (true) {
-            AgentBudget.ExitReason exitReason = budget.check();
-            if (exitReason != AgentBudget.ExitReason.WITHIN_BUDGET) {
-                streamRenderer.finish();
-                String description = budget.describeExit(exitReason);
-                log.warn("[{}] run exhausted budget: reason={}, iteration={}, tokens={}/{}",
-                        name, exitReason, budget.iteration(),
-                        budget.totalInputTokens() + budget.totalOutputTokens(), budget.tokenBudget());
-                return AgentMessage.error(name, role, description);
-            }
-
-            budget.beginIteration();
-
-            // 调 LLM 前评估 conversationHistory 是否接近 window 上限；超阈值压缩早期消息为摘要。
-            injectPendingLspDiagnostics(out);
-            maybeCompactHistory(out);  //检查 conversationHistory 是否接近 LLM 上下文窗口上限。如果快满了，调用 ConversationHistoryCompactor 把早期对话压缩成摘要，腾出空间。
-
-            // 调用 LLM 进行推理
-            try {
-                LlmClient.ChatResponse response = llmClient.chat(
-                        conversationHistory,        // 对话历史
-                        /*
-                            工具定义 ：只有 WORKER 角色才会传工具定义（ shouldUseTools() 检查 role == AgentRole.WORKER ）。
-                             PLANNER 和 REVIEWER 只做分析和输出，不调用工具。
-                        */
-                        shouldUseTools() && llmClient.supportsTools() ? toolRegistry.getToolDefinitions() : null,
-                        streamRenderer  //流式回调 ：LLM 返回的内容增量会实时传给 streamRenderer ，展示在终端上。
-                );
-                LlmTraceLogger.logReasoning(log,
-                        "sub-agent name=" + name + " role=" + role + " iteration=" + budget.iteration(),
-                        llmClient,
-                        response.reasoningContent());
-
-                budget.recordTokens(response.inputTokens(), response.outputTokens(), response.cachedInputTokens());
-
-                // 工具调用分支
-                if (response.hasToolCalls()) {
-                    budget.recordToolCalls(response.toolCalls());
-                    printToolCalls(out, response.toolCalls());  // 打印工具调用信息到终端
-                    conversationHistory.add(LlmClient.Message.assistant(  // 把工具调用请求加入LLM上下文
-                            response.reasoningContent(),
-                            response.content(),
-                            response.toolCalls()
-                    ));
-
-                    // 在工具执行前 flush 并重置流式渲染器：TerminalMarkdownRenderer 按换行 flush，
-                    // 没有换行的 pending 内容会被 HITL 提示"跨过"导致标题错位。
-                    streamRenderer.resetBetweenIterations();  // 重置渲染状态，为下一轮做准备
-
-                    List<ToolExecutionResult> toolResults = executeToolCalls(response.toolCalls());
-                    for (ToolExecutionResult toolResult : toolResults) {
-                        conversationHistory.add(LlmClient.Message.tool(toolResult.id(), toolResult.result()));
+        AgentExecutionKernel.Result kernelResult = AgentExecutionKernel.run(
+                llmClient,
+                toolRegistry,
+                conversationHistory,
+                budget,
+                activeToolPolicy,
+                streamRenderer,
+                new AgentExecutionKernel.Hooks() {
+                    @Override
+                    public void beforeIteration(List<LlmClient.Message> history, AgentBudget ignored) {
+                        injectPendingLspDiagnostics(out);
+                        maybeCompactHistory(out);
                     }
-                    appendImageToolMessages(toolResults);  // 处理返回的图片结果
-                    continue;
-                }
 
-                // 没有工具调用，返回最终结果
-                conversationHistory.add(LlmClient.Message.assistant(response.content()));
+                    @Override
+                    public boolean useTools() {
+                        return shouldUseTools();
+                    }
 
-                streamRenderer.finish();
+                    @Override
+                    public void onToolCalls(int iteration, LlmClient.ChatResponse response,
+                                            TurnToolPolicy.ToolExposure exposure) {
+                        LlmTraceLogger.logReasoning(log,
+                                "sub-agent name=" + name + " role=" + role + " iteration=" + iteration,
+                                llmClient, response.reasoningContent());
+                        printToolCalls(out, activeToolPolicy.visibleToolCalls(
+                                response.toolCalls(), exposure));
+                        appendConversationMessage(LlmClient.Message.assistant(
+                                response.reasoningContent(), response.content(), response.toolCalls()),
+                                "llm_response");
+                        streamRenderer.resetBetweenIterations();
+                    }
 
-                return AgentMessage.result(name, role, response.content());
+                    @Override
+                    public void onToolResults(int iteration, LlmClient.ChatResponse response,
+                                              List<ToolExecutionResult> toolResults) {
+                        for (ToolExecutionResult toolResult : toolResults) {
+                            appendConversationMessage(
+                                    LlmClient.Message.tool(toolResult.id(), toolResult.result()),
+                                    "tool_execution");
+                        }
+                        appendImageToolMessages(toolResults);
+                    }
 
-            } catch (IOException e) {
-                log.error("[{}] LLM call failed", name, e);
-                streamRenderer.finish();
-                return AgentMessage.error(name, role, "LLM 调用失败: " + e.getMessage());
-            }
+                    @Override
+                    public void onStructuredContext(String block, long version) {
+                        conversationLedger.appendMessage(
+                                "team", name, "structured_context", LlmClient.Message.user(block));
+                    }
+
+                    @Override
+                    public void onFinal(int iteration, LlmClient.ChatResponse response) {
+                        LlmTraceLogger.logReasoning(log,
+                                "sub-agent name=" + name + " role=" + role + " iteration=" + iteration,
+                                llmClient, response.reasoningContent());
+                        conversationHistory.add(LlmClient.Message.assistant(response.content()));
+                        conversationLedger.appendMessage(
+                                "team", name, "llm_response",
+                                LlmClient.Message.assistant(response.reasoningContent(), response.content()));
+                    }
+
+                    @Override
+                    public void onError(int iteration, Exception error) {
+                        log.error("[{}] LLM call failed in execution kernel", name, error);
+                        streamRenderer.finish();
+                    }
+                });
+
+        if (kernelResult.state() == AgentExecutionKernel.ChatState.CANCELLED) {
+            streamRenderer.finish();
+            return AgentMessage.error(name, role, "用户取消了此次工具调用");
         }
+        if (kernelResult.state() == AgentExecutionKernel.ChatState.BUDGET_EXIT) {
+            return finalizePartialResult(kernelResult.exitReason(), budget, streamRenderer, out);
+        }
+        if (kernelResult.state() == AgentExecutionKernel.ChatState.FAILED) {
+            return AgentMessage.error(name, role, "LLM 调用失败: " + kernelResult.error().getMessage());
+        }
+        streamRenderer.finish();
+        return AgentMessage.result(name, role, kernelResult.response().content());
+    }
+
+    /** 命中显式预算后禁用工具并执行一次最佳努力收尾，保留已经完成的工作。 */
+    private AgentMessage finalizePartialResult(
+            AgentBudget.ExitReason exitReason,
+            AgentBudget budget,
+            SubAgentStreamRenderer streamRenderer,
+            PrintStream out) {
+        String description = budget.describeExit(exitReason);
+        log.warn("[{}] run exhausted budget: reason={}, iteration={}, tokens={}/{}",
+                name, exitReason, budget.iteration(),
+                budget.totalInputTokens() + budget.totalOutputTokens(), budget.tokenBudget());
+
+        appendConversationMessage(
+                LlmClient.Message.user(budget.finalizationInstruction(exitReason)),
+                "budget_finalization");
+        out.println(AnsiStyle.section("⚠️ [" + name + "] 执行预算已触发，正在整理部分结果"));
+
+        try {
+            LlmClient.ChatResponse response = llmClient.chat(
+                    conversationHistory,
+                    List.of(),
+                    streamRenderer);
+            budget.recordTokens(response.inputTokens(), response.outputTokens(), response.cachedInputTokens());
+            String content = response.content() == null ? "" : response.content().trim();
+            String partialResult = formatPartialResult(description, content);
+            conversationHistory.add(LlmClient.Message.assistant(partialResult));
+            conversationLedger.appendMessage(
+                    "team",
+                    name,
+                    "budget_finalization_response",
+                    LlmClient.Message.assistant(response.reasoningContent(), partialResult));
+            streamRenderer.finish();
+            return AgentMessage.result(name, role, partialResult);
+        } catch (IOException e) {
+            log.error("[{}] LLM finalization call failed after budget exhaustion", name, e);
+            streamRenderer.finish();
+            return AgentMessage.result(
+                    name,
+                    role,
+                    formatPartialResult(description, "收尾调用失败：" + e.getMessage()));
+        }
+    }
+
+    private String formatPartialResult(String description, String content) {
+        String heading = "⚠️ 部分完成（" + description + "）";
+        return content == null || content.isBlank() ? heading : heading + "\n\n" + content;
     }
 
     /**
@@ -272,13 +377,28 @@ public class SubAgent {
     }
 
     public AgentMessage executeWithContext(AgentMessage task, String context, PrintStream out) {
+        TurnToolPolicy activeToolPolicy = turnToolPolicy == null
+                ? TurnToolPolicy.forExplicitTask(
+                        task.content(),
+                        toolRegistry.isSharedBrowserSession(),
+                        toolRegistry.hasAgentOwnedCurrentBrowserPage())
+                : turnToolPolicy.fork();
+        try {
+            return executeWithContext(task, context, out, activeToolPolicy);
+        } finally {
+            activeToolPolicy.releaseBrowserLease();
+        }
+    }
+
+    AgentMessage executeWithContext(AgentMessage task, String context, PrintStream out,
+                                    TurnToolPolicy activeToolPolicy) {
         String enrichedContent = task.content();
         if (context != null && !context.isEmpty()) {
             enrichedContent = context + "\n\n当前任务：" + task.content();
         }
         AgentMessage enrichedTask = new AgentMessage(task.fromAgent(), task.fromRole(),
                 enrichedContent, task.type());
-        return execute(enrichedTask, out);
+        return executeWithPolicy(enrichedTask, out, activeToolPolicy);
     }
 
     /**
@@ -298,10 +418,16 @@ public class SubAgent {
      * 清空对话历史（保留系统提示词），用于处理下一个独立任务
      */
     public void clearHistory() {
-        // 取出第 0 条（system prompt）
+        autoCompactionManager.clear(conversationHistory);
         LlmClient.Message systemMsg = conversationHistory.get(0);
+        conversationLedger.appendEvent(
+                "history_clear",
+                "team",
+                name,
+                "task_boundary",
+                Map.of("discardedViewMessages", Math.max(0, conversationHistory.size() - 1)));
         conversationHistory.clear();
-        conversationHistory.add(systemMsg);   // 把 system prompt 放回去
+        conversationHistory.add(systemMsg);
     }
 
     private void pruneHistoricalImagePayloads() {
@@ -318,6 +444,12 @@ public class SubAgent {
             imageCount += images;
         }
         if (imageCount > 0) {
+            conversationLedger.appendEvent(
+                    "view_image_prune",
+                    "team",
+                    name,
+                    "before_next_task",
+                    Map.of("messages", messageCount, "images", imageCount));
             log.info("[{}] pruned historical image payloads before sub-agent turn: messages={}, images={}",
                     name, messageCount, imageCount);
         }
@@ -330,18 +462,21 @@ public class SubAgent {
         return role == AgentRole.WORKER;
     }
 
-    //  注入 LSP 诊断报告，帮助子代理理解任务上下文
     private void injectPendingLspDiagnostics(PrintStream out) {
         LspDiagnosticReport report = toolRegistry.flushPendingLspDiagnostics();
         if (report == null || report.isEmpty()) {
             return;
         }
-        conversationHistory.add(LlmClient.Message.user(report.promptText()));
+        appendConversationMessage(
+                LlmClient.Message.user(report.promptText()),
+                "lsp_diagnostics");
         out.println(report.displayText());
         log.info("[{}] injected LSP diagnostics into sub-agent conversation", name);
     }
 
-    private List<ToolExecutionResult> executeToolCalls(List<LlmClient.ToolCall> toolCalls) {
+    private List<ToolExecutionResult> executeToolCalls(List<LlmClient.ToolCall> toolCalls,
+                                                       TurnToolPolicy activeToolPolicy,
+                                                       TurnToolPolicy.ToolExposure toolExposure) {
         List<ToolInvocation> invocations = new ArrayList<>();
         for (LlmClient.ToolCall toolCall : toolCalls) {
             String toolName = toolCall.function().name();
@@ -354,7 +489,7 @@ public class SubAgent {
         if (invocations.size() > 1) {
             log.info("[{}] executing {} tool calls in parallel", name, invocations.size());
         }
-        return toolRegistry.executeTools(invocations);
+        return activeToolPolicy.execute(toolRegistry, invocations, toolExposure);
     }
 
     private void appendImageToolMessages(List<ToolExecutionResult> toolResults) {
@@ -368,8 +503,15 @@ public class SubAgent {
             List<LlmClient.ContentPart> parts = new ArrayList<>();
             parts.add(LlmClient.ContentPart.text("工具 " + result.name() + " 返回了图片内容，请结合上面的工具文本结果分析。"));
             parts.addAll(result.imageParts());
-            conversationHistory.add(LlmClient.Message.user(parts));
+            appendConversationMessage(
+                    LlmClient.Message.user(parts),
+                    "image_tool_result");
         }
+    }
+
+    private void appendConversationMessage(LlmClient.Message message, String source) {
+        conversationHistory.add(message);
+        conversationLedger.appendMessage("team", name, source, message);
     }
 
     private static void printToolCalls(PrintStream out, List<LlmClient.ToolCall> toolCalls) {
@@ -451,6 +593,7 @@ public class SubAgent {
     /**
      * SubAgent 流式渲染器，分区展示 reasoning_content 与 content。
      *
+     * 与 {@link com.paicli.agent.Agent.StreamRenderer} 使用同一策略应对
      * "content 开始后又追加 reasoning"的场景：迟到的 reasoning 会被累积到 lateReasoning，
      * 在 finish() 时以"🧠 补充思考"独立展示，避免混入结果区。
      */

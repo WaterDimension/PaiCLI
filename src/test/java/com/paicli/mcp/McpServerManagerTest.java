@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -129,6 +130,21 @@ class McpServerManagerTest {
         assertEquals(McpServerStatus.STARTING, server.status());
         assertFalse(registry.hasTool("mcp__slow__echo"));
         assertTrue(out.toString(StandardCharsets.UTF_8).contains("后台继续启动"));
+    }
+
+    @Test
+    void excludedServersRemainStoppedForLazyStartup() throws Exception {
+        enqueueInitialize();
+        enqueueToolsList(toolJson("echo", "Echo"));
+        loadServersFromMap(Map.of(
+                "ready", httpConfig(webServer),
+                "lazy", httpConfig(webServer)));
+
+        manager.startAll(null, Duration.ofSeconds(2), Set.of("lazy"));
+
+        assertEquals(McpServerStatus.READY, manager.server("ready").status());
+        assertEquals(McpServerStatus.DISABLED, manager.server("lazy").status());
+        assertFalse(registry.hasTool("mcp__lazy__echo"));
     }
 
     @Test

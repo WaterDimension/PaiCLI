@@ -41,6 +41,28 @@ class LlmClientFactoryTest {
     }
 
     @Test
+    void createsHunyuanClientFromHy4AliasAndConfiguredProvider() {
+        PaiCliConfig config = new PaiCliConfig();
+        config.getProviders().put("hunyuan",
+                new PaiCliConfig.ProviderConfig(
+                        "test-hunyuan-key",
+                        "https://tokenhub.tencentmaas.com/v1",
+                        "hy4-preview"));
+
+        LlmClient client = LlmClientFactory.create("hy4", config);
+        LlmClient previewAliasClient = LlmClientFactory.create("hy4-preview", config);
+
+        HunyuanClient hunyuanClient = assertInstanceOf(HunyuanClient.class, client);
+        assertInstanceOf(HunyuanClient.class, previewAliasClient);
+        assertEquals("hunyuan", hunyuanClient.getProviderName());
+        assertEquals("hy4-preview", hunyuanClient.getModelName());
+        assertEquals("https://tokenhub.tencentmaas.com/v1/chat/completions", hunyuanClient.getApiUrl());
+        assertEquals(1_000_000, hunyuanClient.maxContextWindow());
+        assertEquals(false, hunyuanClient.supportsImageInput());
+        assertEquals(true, hunyuanClient.supportsPromptCaching());
+    }
+
+    @Test
     void createsStepClientFromStepfunAliasAndCustomBaseUrl() {
         PaiCliConfig config = new PaiCliConfig();
         config.setProviders(new LinkedHashMap<>());
@@ -113,6 +135,25 @@ class LlmClientFactoryTest {
         assertEquals("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions", xfyunClient.getApiUrl());
         assertEquals(128_000, xfyunClient.maxContextWindow());
         assertEquals(false, xfyunClient.supportsTools());
+    }
+
+    @Test
+    void createsAgnesClientFromAliasAndConfiguredProvider() {
+        PaiCliConfig config = new PaiCliConfig();
+        config.setProviders(new LinkedHashMap<>());
+        config.getProviders().put("agnes",
+                new PaiCliConfig.ProviderConfig(
+                        "test-agnes-key",
+                        "https://apihub.agnes-ai.com/v1",
+                        "agnes-2.0-flash"));
+
+        LlmClient client = LlmClientFactory.create("agnes-ai", config);
+
+        AgnesClient agnesClient = assertInstanceOf(AgnesClient.class, client);
+        assertEquals("agnes", agnesClient.getProviderName());
+        assertEquals("agnes-2.0-flash", agnesClient.getModelName());
+        assertEquals("https://apihub.agnes-ai.com/v1/chat/completions", agnesClient.getApiUrl());
+        assertEquals(1_000_000, agnesClient.maxContextWindow());
     }
 
     @Test

@@ -77,7 +77,7 @@
 - `TextField`：底部输入框（替代 JLine LineReader）
 - `Border` / `BackgroundColor`：面板边框和主题
 
-**当前版本**：Lanterna `3.1.3`（需要 Java 17+ 支持）。
+**当前版本**：Lanterna `3.1.3`（需要 Java 25+ 运行环境）。
 
 **JLine 保留用途**：
 - `Terminal` 底层（Lanterna 依赖 JLine Terminal 做 ANSI 和键盘输入）
@@ -915,7 +915,7 @@ PAICLI_TUI=true NO_TUI=true java -jar target/paicli-1.0-SNAPSHOT.jar
 - **安装包分发**（参见 §6.7）：
   - `mvn clean package` 产出 `target/paicli-1.0-SNAPSHOT.jar`（pom.xml 仍保持 `1.0-SNAPSHOT`，Banner 显示 `16.0.0`）
   - 配置 `maven-assembly-plugin` 或 `maven-shade-plugin` 做**可执行 fat jar**（包含 Lanterna 依赖，用户 `java -jar` 即可运行）
-  - 编写 `INSTALL.md`（安装说明：JDK 17 + `java -jar` 两步）
+  - 编写 `INSTALL.md`（安装说明：JDK 25 + `java -jar` 两步）
   - GitHub Actions Release workflow 留给后续分发增强
 
 **手测清单**（必跑，结果写到 commit description）：

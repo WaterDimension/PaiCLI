@@ -28,20 +28,19 @@ public interface LlmClient {
         return true;
     }
 
+    default boolean supportsImageInput() {
+        return true;
+    }
+
     default String promptCacheMode() {
         return "none";
     }
 
-    /**
-     * 多模态内容部分记录，支持文本、图片等
-     * @param type 内容类型，例如 "text"、"image_base64"、"image_url"
-     * @param text 文本内容（可选）
-     * @param imageBase64 图片 base64 编码（可选）
-     * @param imageUrl 图片 URL（可选）
-     * @param mimeType 图片 MIME 类型（可选）
-     */
+    /** Applies explicit provider generation settings from PaiCLI configuration. */
+    default void configureGenerationOptions(Double temperature, Integer maxTokens) {
+    }
+
     record ContentPart(String type, String text, String imageBase64, String imageUrl, String mimeType) {
-        
         public static ContentPart text(String text) {
             return new ContentPart("text", text, null, null, null);
         }
@@ -63,17 +62,9 @@ public interface LlmClient {
             return "image_base64".equals(type) || "image_url".equals(type);
         }
     }
-    /**
-     * @param role 角色，例如 "system/user/assistant/tool"
-     * @param content 消息内容
-     * @param reasoningContent 推理内容（可选）（用于 DeepSeek/Kimi 的 thinking 模式）
-     * @param toolCalls 工具调用列表（可选）assistant 角色使用
-     * @param toolCallId 工具调用 ID（可选）(tool 角色使用) ---- 每一个工具调用 ，都要创建 一条独立的 tool 消息 
-     * @param contentParts 多模态内容部分列表（支持图片等）（可选）
-     */
+
     record Message(String role, String content, String reasoningContent, List<ToolCall> toolCalls,
                    String toolCallId, List<ContentPart> contentParts) {
-
         public Message(String role, String content, String reasoningContent, List<ToolCall> toolCalls,
                        String toolCallId) {
             this(role, content, reasoningContent, toolCalls, toolCallId, null);
@@ -116,18 +107,10 @@ public interface LlmClient {
             return new Message("tool", content, null, null, toolCallId);
         }
 
-        /**
-         * 是否包含多模态内容部分（支持图片等）
-         * @return 如果包含多模态内容部分，则返回 true；否则返回 false
-         */
         public boolean hasContentParts() {
             return contentParts != null && !contentParts.isEmpty();
         }
 
-        /**
-         * 是否包含图片内容（支持图片附件）
-         * @return 如果包含图片内容，则返回 true；否则返回 false
-         */
         public boolean hasImageContent() {
             return hasContentParts() && contentParts.stream().anyMatch(ContentPart::isImage);
         }
@@ -146,6 +129,10 @@ public interface LlmClient {
         }
 
         public Message withoutImageContent() {
+            return withoutImageContent("历史图片附件已省略 {count} 张；如需重新查看，请使用上文 Image source 或相关工具结果。");
+        }
+
+        public Message withoutImageContent(String noticeTemplate) {
             if (!hasImageContent()) {
                 return this;
             }
@@ -161,8 +148,10 @@ public interface LlmClient {
                     stripped.add(part);
                 }
             }
-            stripped.add(ContentPart.text("[历史图片附件已省略 " + omitted
-                    + " 张；如需重新查看，请使用上文 Image source 或相关工具结果。]"));
+            String notice = noticeTemplate == null || noticeTemplate.isBlank()
+                    ? "图片附件已省略 {count} 张。"
+                    : noticeTemplate;
+            stripped.add(ContentPart.text("[" + notice.replace("{count}", String.valueOf(omitted)) + "]"));
             return new Message(role, plainText(stripped), reasoningContent, toolCalls, toolCallId, List.copyOf(stripped));
         }
 
@@ -211,23 +200,11 @@ public interface LlmClient {
     interface StreamListener {
         StreamListener NO_OP = new StreamListener() {};
 
-        // 收到思考过程的增量内容时回调，delta 可能是部分文本、部分推理内容或部分工具调用信息
         default void onReasoningDelta(String delta) {}
 
-        // 收到内容增量时回调，delta 可能是部分文本内容或部分工具调用信息
         default void onContentDelta(String delta) {}
     }
 
-    /**
-     * 聊天响应记录，包含角色、内容、推理内容、工具调用列表以及输入输出 token 数等信息
-     * @param role
-     * @param content
-     * @param reasoningContent
-     * @param toolCalls
-     * @param inputTokens
-     * @param outputTokens
-     * @param cachedInputTokens
-     */
     record ChatResponse(String role, String content, String reasoningContent, List<ToolCall> toolCalls,
                         int inputTokens, int outputTokens, int cachedInputTokens) {
         public ChatResponse(String role, String content, List<ToolCall> toolCalls,

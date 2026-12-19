@@ -49,6 +49,7 @@ import java.util.concurrent.*;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.Locale;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -80,6 +81,7 @@ public class ToolRegistry {
     private static final Set<String> AUDIT_TOOLS = Set.of("write_file", "execute_command", "create_project", "revert_turn");
     private final Map<String, Tool> tools = new ConcurrentHashMap<>();
     private final Map<String, McpRegisteredTool> mcpTools = new ConcurrentHashMap<>();
+    private volatile List<com.paicli.llm.LlmClient.Tool> cachedToolDefinitions;
     private final long commandTimeoutSeconds;
     private final long toolBatchTimeoutSeconds;
     private static final int DEFAULT_FETCH_MAX_CHARS = 8_000;
@@ -100,6 +102,7 @@ public class ToolRegistry {
     private LspManager lspManager = new LspManager(projectPath);
     private SnapshotService snapshotService = SnapshotService.forProject(Path.of(projectPath));
     private boolean customSnapshotService;
+    private boolean sanitizeCommandEnvironment;
     private volatile String currentProvider = "";
     private volatile String currentModel = "";
 
@@ -146,6 +149,16 @@ public class ToolRegistry {
         return projectPath;
     }
 
+    /**
+     * Removes credential-like variables from child processes launched by
+     * {@code execute_command}. This is opt-in so normal interactive sessions keep
+     * their existing environment behavior, while unattended benchmark workers can
+     * prevent model-authentication credentials from leaking into evaluated shells.
+     */
+    public void setSanitizeCommandEnvironment(boolean sanitizeCommandEnvironment) {
+        this.sanitizeCommandEnvironment = sanitizeCommandEnvironment;
+    }
+
     public void setContextProfile(ContextProfile contextProfile) {
         if (contextProfile != null) {
             this.contextProfile = contextProfile;
@@ -167,6 +180,14 @@ public class ToolRegistry {
 
     protected BrowserGuard getBrowserGuard() {
         return browserGuard;
+    }
+
+    public boolean isSharedBrowserSession() {
+        return browserGuard != null && browserGuard.isSharedMode();
+    }
+
+    public boolean hasAgentOwnedCurrentBrowserPage() {
+        return browserGuard != null && browserGuard.hasAgentOwnedCurrentPage();
     }
 
     public void setBrowserConnector(BrowserConnector browserConnector) {
@@ -230,9 +251,7 @@ public class ToolRegistry {
      */
     private void registerFileTools() {
         // read_file 工具
-        tools.put("read_file", 
-        // 工具定义
-            new Tool(
+        tools.put("read_file", new Tool(
                 "read_file",
                 "读取文件内容（仅限项目根目录之内）；可用 offset/limit 按行读取，避免把大文件整段塞进上下文",
                 createParameters(
@@ -254,12 +273,10 @@ public class ToolRegistry {
         tools.put("write_file", new Tool(
                 "write_file",
                 "写入文件内容（仅限项目根目录之内，单文件 5MB 上限）",
-                // JSON Schema 格式的参数定义
                 createParameters(
                         new Param("path", "string", "文件路径", true),
                         new Param("content", "string", "文件内容", true)
                 ),
-                // write_file 工具的执行器（Lambda 表达式）
                 args -> {
                     String path = args.get("path");
                     String content = args.get("content") == null ? "" : args.get("content");
@@ -302,10 +319,8 @@ public class ToolRegistry {
                 "列出目录内容（仅限项目根目录之内）",
                 createParameters(new Param("path", "string", "目录路径", true)),
                 args -> {
-                    // args 是 Map<String, String>，key 是参数名，value 是参数值
                     Path safe = pathGuard.resolveSafe(args.get("path"));
                     try {
-                         // 调用 Java 标准库列出文件
                         File[] files = safe.toFile().listFiles();
                         if (files == null) {
                             return "目录为空或不存在";
@@ -352,26 +367,15 @@ public class ToolRegistry {
         ));
     }
 
-    /**
-     * 读取文件内容（工具调用）
-     * @param file 文件路径
-     * @param args 参数映射
-     * @return 文件内容或错误信息
-     * @throws IOException
-     */
     private String readFileForTool(Path file, Map<String, String> args) throws IOException {
         if (!Files.isRegularFile(file)) {
             return "读取文件失败: 不是普通文件";
         }
-
-        // 检查是否需要按行读取
         boolean ranged = args.containsKey("offset") || args.containsKey("limit");
         if (!ranged) {
-            // 读取全文
             return "文件内容:\n" + Files.readString(file);
         }
 
-        // 按行读取
         int offset = Math.max(1, parseInt(args.get("offset"), 1));
         int limit = Math.max(1, Math.min(parseInt(args.get("limit"), 200), MAX_READ_FILE_LINES));
         List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
@@ -414,7 +418,7 @@ public class ToolRegistry {
                 }
                 Path relative = projectRoot.relativize(path);
                 if (matcher.matches(relative) || fileNameMatcher.matches(path.getFileName())) {
-                    matches.add(relative.toString());
+                    matches.add(relative.toString().replace('\\', '/'));
                 }
             }));
         } catch (Exception e) {
@@ -532,7 +536,7 @@ public class ToolRegistry {
     private void registerShellTools() {
         tools.put("execute_command", new Tool(
                 "execute_command",
-                "在项目根目录执行短时 Shell 命令，如 ls、mvn compile；不要用来读取文件内容，读文件请使用 read_file（默认 60 秒超时，不允许全盘扫描）",
+                "在当前项目目录中执行短时 Shell 命令（默认 60 秒超时，不允许全盘扫描）",
                 createParameters(new Param("command", "string", "要执行的命令", true)),
                 args -> executeCommand(args.get("command"))
         ));
@@ -645,10 +649,10 @@ public class ToolRegistry {
 
         tools.put("web_fetch", new Tool(
                 "web_fetch",
-                "抓取指定 URL，提取正文转 Markdown。" +
+                "抓取当前顶层用户原文提供或本执行分支成功 web_search 结果发现的 URL，提取正文转 Markdown；不得使用模型猜测的 URL。" +
                         "适用静态 / SSR 页面（博客、文档、官网）；JS 渲染或防爬站会返回空正文，本期不重试。",
                 createParameters(
-                        new Param("url", "string", "完整 URL，需 http 或 https 协议", true),
+                        new Param("url", "string", "有可信来源的完整 URL，需 http 或 https 协议", true),
                         new Param("max_chars", "integer", "返回 Markdown 最大字符数（默认 8000，超出截断）", false)
                 ),
                 args -> webFetch(args.get("url"), parseInt(args.get("max_chars"), DEFAULT_FETCH_MAX_CHARS))
@@ -839,6 +843,10 @@ public class ToolRegistry {
         return searchProvider;
     }
 
+    void setSearchProvider(SearchProvider searchProvider) {
+        this.searchProvider = Objects.requireNonNull(searchProvider, "searchProvider");
+    }
+
     private synchronized WebFetcher webFetcher() {
         if (webFetcher == null) {
             webFetcher = new WebFetcher();
@@ -861,8 +869,12 @@ public class ToolRegistry {
     }
 
     String webSearch(String query, int topK) {
+        return webSearchOutput(query, topK).text();
+    }
+
+    private ToolOutput webSearchOutput(String query, int topK) {
         if (query == null || query.isBlank()) {
-            return "搜索关键词不能为空";
+            return ToolOutput.failure("搜索关键词不能为空");
         }
         if (shouldPreferStepSearch() && tools.containsKey(STEP_SEARCH_TOOL)) {
             ObjectNode args = mapper.createObjectNode();
@@ -871,18 +883,43 @@ public class ToolRegistry {
                     "top_k", "topK", "max_results", "num_results", "limit", "count");
             ToolOutput output = executeToolOutput(STEP_SEARCH_TOOL, args.toString());
             if (isUsableMcpOutput(output)) {
-                return "🔍 [StepSearch] " + query.trim() + "\n\n" + output.text().trim();
+                // StepSearch currently returns unstructured MCP prose. Keep it
+                // useful as search text, but do not mint URL authority from it.
+                return ToolOutput.text(
+                        "🔍 [StepSearch] " + query.trim() + "\n\n" + output.text().trim());
             }
         }
         SearchProvider provider = searchProvider();
         if (!provider.isReady()) {
-            return "⚠️ " + provider.unavailableHint();
+            return ToolOutput.failure("⚠️ " + provider.unavailableHint());
         }
         try {
             List<SearchResult> results = provider.search(query.trim(), topK);
-            return formatSearchResults(provider.name(), query, results);
+            List<String> discoveredUrls = results == null
+                    ? List.of()
+                    : results.stream()
+                    .map(SearchResult::url)
+                    .filter(ToolRegistry::isHttpUrl)
+                    .distinct()
+                    .toList();
+            return ToolOutput.discovered(
+                    formatSearchResults(provider.name(), query, results), discoveredUrls);
         } catch (Exception e) {
-            return "搜索失败 (" + provider.name() + "): " + e.getMessage();
+            return ToolOutput.failure("搜索失败 (" + provider.name() + "): " + e.getMessage());
+        }
+    }
+
+    private static boolean isHttpUrl(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        try {
+            java.net.URI uri = java.net.URI.create(value.trim());
+            return ("http".equalsIgnoreCase(uri.getScheme())
+                    || "https".equalsIgnoreCase(uri.getScheme()))
+                    && uri.getHost() != null;
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 
@@ -986,7 +1023,8 @@ public class ToolRegistry {
     }
 
     private boolean isUsableMcpOutput(ToolOutput output) {
-        if (output == null || output.text() == null || output.text().isBlank()) {
+        if (output == null || !output.successful()
+                || output.text() == null || output.text().isBlank()) {
             return false;
         }
         String text = output.text().trim();
@@ -1017,26 +1055,14 @@ public class ToolRegistry {
     }
 
     /**
-     * 将 Param 对象数组转换为 标准 JSON Schema 格式 的参数定义。
-     * @param params 参数定义数组：type, description, required
-     * @return 标准 JSON Schema 格式的参数定义
-     * 
-        JsonNode          ← 所有节点的父类型
-        ├── ObjectNode  ← JSON 对象，存键值对（put / putObject / putArray）
-        └── ArrayNode   ← JSON 数组，存多个值（add）
+     * 创建参数定义
      */
     private JsonNode createParameters(Param... params) {
-        // 1. 创建根节点，类型为 object
         ObjectNode parameters = mapper.createObjectNode();
         parameters.put("type", "object");
-
-        // 2. 创建 properties 节点
         ObjectNode properties = parameters.putObject("properties");
-
-        // 3. 创建 required 字段（存储必填参数名）
         ArrayNode required = parameters.putArray("required");
 
-        // 4. 遍历所有 Param，构建参数定义
         for (Param param : params) {
             ObjectNode prop = properties.putObject(param.name());
             prop.put("type", param.type());
@@ -1048,27 +1074,28 @@ public class ToolRegistry {
 
         return parameters;
     }
-    /*
-        {
-            "type": "object",
-            "properties": {
-                "path": {
-                "type": "string",
-                "description": "文件路径"
-                }
-            },
-            "required": ["path"]
-        } 
-    */
 
     /**
-     * 把当前注册表里的工具 tools，转换成 LLM 客户端需要的工具定义列表返回
-     * @return tool名字、描述、参数定义（JSON Schema）等信息的集合
+     * 获取所有工具定义（用于LLM）
      */
     public List<com.paicli.llm.LlmClient.Tool> getToolDefinitions() {
-        return tools.values().stream()
-                .map(t -> new com.paicli.llm.LlmClient.Tool(t.name(), t.description(), t.parameters()))
-                .toList();
+        List<com.paicli.llm.LlmClient.Tool> cached = cachedToolDefinitions;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (this) {
+            if (cachedToolDefinitions == null) {
+                cachedToolDefinitions = tools.values().stream()
+                        .sorted(Comparator.comparing(Tool::name))
+                        .map(t -> new com.paicli.llm.LlmClient.Tool(t.name(), t.description(), t.parameters()))
+                        .toList();
+            }
+            return cachedToolDefinitions;
+        }
+    }
+
+    private synchronized void invalidateToolDefinitions() {
+        cachedToolDefinitions = null;
     }
 
     /**
@@ -1081,31 +1108,22 @@ public class ToolRegistry {
     public synchronized void registerMcpTool(McpToolDescriptor descriptor, Function<String, String> invoker) {
         Objects.requireNonNull(descriptor, "descriptor");
         Objects.requireNonNull(invoker, "invoker");
-        // 注册工具输出，将字符串结果转换为 ToolOutput
         registerMcpToolOutput(descriptor, args -> ToolOutput.text(invoker.apply(args)));
     }
 
     public synchronized void registerMcpToolOutput(McpToolDescriptor descriptor, Function<String, ToolOutput> invoker) {
-        // 1. 参数校验
         Objects.requireNonNull(descriptor, "descriptor");
         Objects.requireNonNull(invoker, "invoker");
-
-        // 2. 获取工具的命名空间名称
         String toolName = descriptor.namespacedName();
-
-        // 3. 创建注册工具实例
         McpRegisteredTool registered = new McpRegisteredTool(descriptor, invoker);
-
-        // 4. 存入工具缓存
         mcpTools.put(toolName, registered);
-
-        // 5. 同时在 tools Map 中注册一个"壳"工具（给 LLM 看的定义）
         tools.put(toolName, new Tool(
                 toolName,
                 mcpDescription(descriptor),
                 descriptor.inputSchema(),
                 args -> "MCP 工具不应通过 Map<String,String> 入口执行"
         ));
+        invalidateToolDefinitions();
     }
 
     public synchronized void unregisterMcpTool(String toolName) {
@@ -1114,6 +1132,7 @@ public class ToolRegistry {
         }
         mcpTools.remove(toolName);
         tools.remove(toolName);
+        invalidateToolDefinitions();
     }
 
     public synchronized void replaceMcpToolsForServer(String serverName, List<McpToolDescriptor> newTools,
@@ -1135,13 +1154,14 @@ public class ToolRegistry {
             mcpTools.remove(toolName);
             tools.remove(toolName);
         }
+        invalidateToolDefinitions();
         for (McpToolDescriptor descriptor : newTools) {
             registerMcpToolOutput(descriptor, invokerFactory.apply(descriptor));
         }
     }
 
     /**
-     * Agent执行工具调用
+     * 执行工具调用
      *
      * 危险工具（write_file / execute_command / create_project）会写一行审计：
      * - 策略拦截（PathGuard / CommandGuard / 文件大小上限）→ deny
@@ -1154,19 +1174,18 @@ public class ToolRegistry {
 
     public ToolOutput executeToolOutput(String name, String argumentsJson) {
         if (isLegacyExecuteToolOverride()) {
-            return ToolOutput.text(executeTool(name, argumentsJson));
+            return classifyTextOutput(executeTool(name, argumentsJson));
         }
         return doExecuteTool(name, argumentsJson);
     }
 
     protected ToolOutput doExecuteTool(String name, String argumentsJson) {
-        // a. 从 tools Map 取出 Tool 对象
         if (CancellationContext.isCancelled()) {
-            return ToolOutput.text("用户取消了此次工具调用");
+            return ToolOutput.failure("用户取消了此次工具调用");
         }
         Tool tool = tools.get(name);
         if (tool == null) {
-            return ToolOutput.text("未知工具: " + name);
+            return ToolOutput.failure("未知工具: " + name);
         }
 
         boolean shouldAudit = shouldAudit(name);
@@ -1185,45 +1204,87 @@ public class ToolRegistry {
                 if (output == null) {
                     output = ToolOutput.text("");
                 }
+                output = classifyOutput(output);
                 if (browserGuard != null) {
-                    browserGuard.applyAfterExecution(name, argumentsJson, output.text());
+                    String rawText = output.text();
+                    browserGuard.applyAfterExecution(
+                            name, argumentsJson, rawText, output.successful());
+                    String safeText = browserGuard.sanitizeResult(
+                            name, argumentsJson, rawText, output.successful());
+                    if (!safeText.equals(rawText)) {
+                        output = new ToolOutput(
+                                safeText,
+                                output.imageParts(),
+                                output.successful(),
+                                output.discoveredUrls());
+                    }
                 }
                 if (shouldAudit) {
                     auditLog.record(AuditLog.AuditEntry.allow(name, argumentsJson, elapsedMillis(start), auditMetadata));
                 }
                 return output;
             }
-            // b. 解析 JSON 参数成对象
+
             JsonNode args = mapper.readTree(argumentsJson);
             Map<String, String> argMap = new HashMap<>();
-            // 把 JSON 解析后的 JsonNode 对象转成 Map<String, String>
-            args.fields()              // 1. 取出 JsonNode 的所有字段（key-value 对）
-                .forEachRemaining(     // 2. 遍历每个字段
-                    entry ->           // 3. entry 是 Map.Entry<String, JsonNode>
-                        argMap.put(    // 4. 放入 HashMap
-                            entry.getKey(),          // key: "path"（参数名）
-                            entry.getValue().asText()// value: "pom.xml"（参数值转成字符串）
-                         )
-    );
-            // c. 执行工具
-            String result = tool.executor().execute(argMap);
+            args.fields().forEachRemaining(entry ->
+                    argMap.put(entry.getKey(), entry.getValue().asText()));
+            ToolOutput output = "web_search".equals(name)
+                    ? webSearchOutput(argMap.get("query"), parseInt(argMap.get("top_k"), 5))
+                    : classifyTextOutput(tool.executor().execute(argMap));
             if (shouldAudit) {
                 auditLog.record(AuditLog.AuditEntry.allow(name, argumentsJson, elapsedMillis(start), auditMetadata));
             }
-            return ToolOutput.text(result);
+            return output;
         } catch (PolicyException e) {
             if (shouldAudit) {
                 auditLog.record(AuditLog.AuditEntry.denyByPolicy(
                         name, argumentsJson, e.getMessage(), elapsedMillis(start), auditMetadata));
             }
-            return ToolOutput.text("🛡️ 策略拒绝: " + e.getMessage());
+            return ToolOutput.failure("🛡️ 策略拒绝: " + e.getMessage());
         } catch (Exception e) {
             if (shouldAudit) {
                 auditLog.record(AuditLog.AuditEntry.error(
                         name, argumentsJson, e.getMessage(), elapsedMillis(start), auditMetadata));
             }
-            return ToolOutput.text("工具执行失败: " + e.getMessage());
+            return ToolOutput.failure("工具执行失败: " + e.getMessage());
         }
+    }
+
+    private static ToolOutput classifyTextOutput(String text) {
+        return looksLikeFailureText(text) ? ToolOutput.failure(text) : ToolOutput.text(text);
+    }
+
+    private static ToolOutput classifyOutput(ToolOutput output) {
+        if (output == null) {
+            return ToolOutput.text("");
+        }
+        if (!output.successful() || !looksLikeFailureText(output.text())) {
+            return output;
+        }
+        return ToolOutput.failure(output.text(), output.imageParts());
+    }
+
+    private static boolean looksLikeFailureText(String text) {
+        if (text == null) {
+            return false;
+        }
+        String value = text.stripLeading();
+        return value.startsWith("🛡️")
+                || value.startsWith("❌")
+                || value.startsWith("[HITL]")
+                || value.startsWith("用户取消了")
+                || value.startsWith("工具执行失败")
+                || value.startsWith("工具执行超时")
+                || value.startsWith("未知工具")
+                || value.startsWith("MCP 工具返回错误")
+                || value.startsWith("MCP 工具调用失败")
+                || value.startsWith("搜索关键词不能为空")
+                || value.startsWith("搜索失败")
+                || value.startsWith("抓取失败")
+                || value.startsWith("URL 不能为空")
+                || value.startsWith("⚠️ 搜索")
+                || value.startsWith("浏览器连接器未初始化");
     }
 
     private boolean isLegacyExecuteToolOverride() {
@@ -1248,10 +1309,11 @@ public class ToolRegistry {
     }
 
     /**
-     * (并行) 执行同一轮 LLM 返回的多个工具调用。
+     * 执行同一轮 LLM 返回的多个工具调用。
      *
      * 结果按传入顺序返回，调用方可以安全地按原 tool_call 顺序回灌消息历史。
-     * 如果某个工具超过批次超时仍未返回，会取消任务并返回超时结果；已完成工具不受影响。
+     * 含浏览器工具的批次按原顺序串行，避免同一浏览器会话内的页面状态互相覆盖；
+     * 其余批次并行执行，超时后取消未完成任务，已完成工具不受影响。
      */
     public List<ToolExecutionResult> executeTools(List<ToolInvocation> invocations) {
         if (invocations == null || invocations.isEmpty()) {
@@ -1267,6 +1329,20 @@ public class ToolRegistry {
             long startedAt = System.nanoTime();
             ToolOutput output = executeToolOutput(invocation.name(), invocation.argumentsJson());
             return List.of(ToolExecutionResult.completed(invocation, output, elapsedMillis(startedAt)));
+        }
+        if (invocations.stream().anyMatch(invocation ->
+                TurnToolPolicy.isBrowserToolName(invocation.name()))) {
+            List<ToolExecutionResult> results = new ArrayList<>(invocations.size());
+            for (ToolInvocation invocation : invocations) {
+                if (CancellationContext.isCancelled()) {
+                    results.add(ToolExecutionResult.failed(invocation, "用户取消了此次工具调用"));
+                    continue;
+                }
+                long startedAt = System.nanoTime();
+                ToolOutput output = executeToolOutput(invocation.name(), invocation.argumentsJson());
+                results.add(ToolExecutionResult.completed(invocation, output, elapsedMillis(startedAt)));
+            }
+            return results;
         }
 
         int parallelism = Math.min(invocations.size(), MAX_PARALLEL_TOOLS);
@@ -1363,20 +1439,24 @@ public class ToolRegistry {
 
         Process process = null;
         try {
-            ProcessBuilder pb = new ProcessBuilder("bash", "-c", normalized);
+            ProcessBuilder pb = isWindows()
+                    ? new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", normalized)
+                    : new ProcessBuilder("bash", "-c", normalized);
             pb.directory(new File(projectPath));
             pb.redirectErrorStream(true);
+            if (sanitizeCommandEnvironment) {
+                removeSensitiveCommandEnvironment(pb.environment());
+            }
             process = pb.start();
 
             Process runningProcess = process;
             Future<String> outputFuture = outputReaderExecutor.submit(() -> readProcessOutput(runningProcess));
 
-            //超时逻辑
             boolean finished = process.waitFor(commandTimeoutSeconds, TimeUnit.SECONDS);
             if (!finished) {
-                process.destroyForcibly();  //强制杀掉进程
-                process.waitFor(2, TimeUnit.SECONDS);  //等待进程结束
-                outputFuture.cancel(true);  // 取消读取线程，避免阻塞
+                process.destroyForcibly();
+                process.waitFor(2, TimeUnit.SECONDS);
+                outputFuture.cancel(true);
                 return "命令执行超时（" + commandTimeoutSeconds + "秒），已强制终止";
             }
 
@@ -1397,6 +1477,35 @@ public class ToolRegistry {
         } finally {
             outputReaderExecutor.shutdownNow();
         }
+    }
+
+    static void removeSensitiveCommandEnvironment(Map<String, String> environment) {
+        if (environment == null || environment.isEmpty()) {
+            return;
+        }
+        environment.keySet().removeIf(ToolRegistry::isSensitiveEnvironmentName);
+    }
+
+    static boolean isSensitiveEnvironmentName(String name) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        String normalized = name.trim().toUpperCase(Locale.ROOT);
+        return normalized.endsWith("_API_KEY")
+                || normalized.endsWith("_AUTH_TOKEN")
+                || normalized.endsWith("_ACCESS_TOKEN")
+                || normalized.endsWith("_REFRESH_TOKEN")
+                || normalized.endsWith("_SECRET")
+                || normalized.endsWith("_PASSWORD")
+                || normalized.contains("PRIVATE_KEY")
+                || normalized.contains("SECRET_ACCESS_KEY")
+                || normalized.contains("CLIENT_SECRET")
+                || normalized.equals("ANTHROPIC_AUTH_TOKEN")
+                || normalized.equals("AUTHORIZATION");
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
 
     private String readProcessOutput(Process process) throws Exception {
@@ -1433,28 +1542,31 @@ public class ToolRegistry {
     // 记录定义
     private record Param(String name, String type, String description, boolean required) {}
 
-    /**
-     * 工具记录，包含工具名称、描述、JSON Schema 格式的参数和执行器。
-     */
     public record Tool(String name, String description, JsonNode parameters, ToolExecutor executor) {}
 
     private record McpRegisteredTool(McpToolDescriptor descriptor, Function<String, ToolOutput> invoker) {}
 
     public record ToolInvocation(String id, String name, String argumentsJson) {}
 
-    /**
-     * 工具执行结果记录
-     * @param id 工具调用 ID
-     * @param name 工具名称
-     * @param argumentsJson 工具调用参数 JSON 字符串
-     * @param result 工具执行结果文本
-     * @param elapsedMillis 工具执行耗时（毫秒）
-     * @param timedOut 工具是否超时执行
-     * @param imageParts 工具执行结果中的图片内容Parts
-     */
     public record ToolExecutionResult(String id, String name, String argumentsJson,
                                       String result, long elapsedMillis, boolean timedOut,
-                                      List<com.paicli.llm.LlmClient.ContentPart> imageParts) {
+                                      List<com.paicli.llm.LlmClient.ContentPart> imageParts,
+                                      boolean successful,
+                                      List<String> discoveredUrls) {
+        public ToolExecutionResult {
+            imageParts = imageParts == null ? List.of() : List.copyOf(imageParts);
+            discoveredUrls = discoveredUrls == null ? List.of() : List.copyOf(discoveredUrls);
+            successful = successful && !timedOut;
+        }
+
+        /** Backward-compatible constructor for existing registries and tests. */
+        public ToolExecutionResult(String id, String name, String argumentsJson,
+                                   String result, long elapsedMillis, boolean timedOut,
+                                   List<com.paicli.llm.LlmClient.ContentPart> imageParts) {
+            this(id, name, argumentsJson, result, elapsedMillis, timedOut, imageParts,
+                    !timedOut && !looksLikeFailureText(result), List.of());
+        }
+
         private static ToolExecutionResult completed(ToolInvocation invocation, ToolOutput output, long elapsedMillis) {
             return new ToolExecutionResult(
                     invocation.id(),
@@ -1463,11 +1575,13 @@ public class ToolRegistry {
                     output == null ? "" : output.text(),
                     elapsedMillis,
                     false,
-                    output == null ? List.of() : output.imageParts());
+                    output == null ? List.of() : output.imageParts(),
+                    output != null && output.successful(),
+                    output == null ? List.of() : output.discoveredUrls());
         }
 
         private static ToolExecutionResult completed(ToolInvocation invocation, String result, long elapsedMillis) {
-            return completed(invocation, ToolOutput.text(result), elapsedMillis);
+            return completed(invocation, classifyTextOutput(result), elapsedMillis);
         }
 
         private static ToolExecutionResult failed(ToolInvocation invocation, String message) {
@@ -1482,6 +1596,8 @@ public class ToolRegistry {
                     "工具执行超时（" + timeoutSeconds + "秒），已取消",
                     timeoutSeconds * 1000,
                     true,
+                    List.of(),
+                    false,
                     List.of()
             );
         }

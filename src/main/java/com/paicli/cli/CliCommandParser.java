@@ -37,12 +37,14 @@ final class CliCommandParser {
         MCP_RESOURCES,
         MCP_PROMPTS,
         BROWSER,
+        WECHAT,
         TASK,
         SKILL_LIST,
         SKILL_SHOW,
         SKILL_ON,
         SKILL_OFF,
         SKILL_RELOAD,
+        BETTER_HARNESS,
         CONFIG,
         EXPORT
     }
@@ -241,6 +243,14 @@ final class CliCommandParser {
             return new ParsedCommand(CommandType.BROWSER, trimmed.substring(9).trim());
         }
 
+        if (trimmed.equalsIgnoreCase("/wechat")) {
+            return new ParsedCommand(CommandType.WECHAT, "start");
+        }
+
+        if (trimmed.regionMatches(true, 0, "/wechat ", 0, 8)) {
+            return new ParsedCommand(CommandType.WECHAT, trimmed.substring(8).trim());
+        }
+
         if (trimmed.equalsIgnoreCase("/task")) {
             return new ParsedCommand(CommandType.TASK, "list");
         }
@@ -271,6 +281,16 @@ final class CliCommandParser {
 
         if (trimmed.equalsIgnoreCase("/export")) {
             return new ParsedCommand(CommandType.EXPORT, null);
+        }
+
+        if (trimmed.equalsIgnoreCase("/better-harness")) {
+            return new ParsedCommand(CommandType.BETTER_HARNESS, null);
+        }
+
+        if (trimmed.regionMatches(true, 0, "/better-harness ", 0, 16)) {
+            return new ParsedCommand(
+                    CommandType.BETTER_HARNESS,
+                    trimmed.substring(16).trim());
         }
 
         if (trimmed.equalsIgnoreCase("/mcp")) {

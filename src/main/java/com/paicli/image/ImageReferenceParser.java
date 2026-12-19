@@ -155,6 +155,14 @@ public class ImageReferenceParser {
     // 其他字符（包括空格、中文、未编码字节）原样保留。
     private static String fileUriToLocalPath(String value) {
         String afterScheme = value.substring("file://".length());
+        // Windows 盘符可能直接出现在 file:// 后面，例如 file://C:\\tmp\\a.png。
+        // file:///C:/tmp/a.png 则需要去掉 URI 语法带来的额外前导斜杠。
+        if (isWindowsDrivePath(afterScheme)) {
+            return percentDecodeUtf8(afterScheme);
+        }
+        if (isWindowsDriveUriPath(afterScheme)) {
+            return percentDecodeUtf8(afterScheme.substring(1));
+        }
         String pathPart;
         if (afterScheme.startsWith("/")) {
             pathPart = afterScheme;
@@ -163,6 +171,21 @@ public class ImageReferenceParser {
             pathPart = slashIdx < 0 ? "/" + afterScheme : afterScheme.substring(slashIdx);
         }
         return percentDecodeUtf8(pathPart);
+    }
+
+    private static boolean isWindowsDrivePath(String value) {
+        return value.length() >= 3
+                && Character.isLetter(value.charAt(0))
+                && value.charAt(1) == ':'
+                && (value.charAt(2) == '\\' || value.charAt(2) == '/');
+    }
+
+    private static boolean isWindowsDriveUriPath(String value) {
+        return value.length() >= 4
+                && value.charAt(0) == '/'
+                && Character.isLetter(value.charAt(1))
+                && value.charAt(2) == ':'
+                && (value.charAt(3) == '\\' || value.charAt(3) == '/');
     }
 
     private static String percentDecodeUtf8(String s) {

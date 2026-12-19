@@ -4,6 +4,7 @@ import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectLoader;
+import org.eclipse.jgit.lib.Constants;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
@@ -65,6 +66,12 @@ public class SideGitManager {
             return null;
         }
         try (Git git = openGit()) {
+            // Avoid creating an identical checkpoint for every turn.  This is
+            // intentionally checked before staging because git.add() walks the
+            // entire work tree and is the dominant local cost on large repos.
+            if (phase != SnapshotPhase.PRE_RESTORE && hasHead(git) && isWorkTreeClean(git)) {
+                return latestSnapshot(git);
+            }
             git.add().addFilepattern(".").call();
             git.add().setUpdate(true).addFilepattern(".").call();
             String message = phase.label() + " " + safeTurnId(turnId)
@@ -91,6 +98,16 @@ public class SideGitManager {
             }
         }
         return snapshots;
+    }
+
+    /** Returns whether the current work tree has no changes relative to Side-Git HEAD. */
+    public synchronized boolean isWorkTreeClean() throws IOException, GitAPIException {
+        if (!config.enabled() || !Files.exists(gitDir.resolve("config"))) {
+            return false;
+        }
+        try (Git git = openGit()) {
+            return !hasHead(git) || isWorkTreeClean(git);
+        }
     }
 
     public synchronized List<TurnSnapshot> listPreTurnSnapshots(int limit) throws IOException, GitAPIException {
@@ -176,19 +193,39 @@ public class SideGitManager {
 
     private Git openGit() throws IOException, GitAPIException {
         Files.createDirectories(gitDir.getParent());
-        if (!Files.exists(gitDir.resolve("config"))) {
-            Git.init()
-                    .setGitDir(gitDir.toFile())
-                    .setDirectory(projectRoot.toFile())
-                    .call()
-                    .close();
-        }
-        writeExcludeFile();
         Repository repository = new FileRepositoryBuilder()
                 .setGitDir(gitDir.toFile())
                 .setWorkTree(projectRoot.toFile())
+                .setMustExist(false)
                 .build();
+        if (!Files.exists(gitDir.resolve("config"))) {
+            // Create the side repository as bare first.  Calling
+            // Repository.create(false) with a work tree outside gitDir writes
+            // a .git pointer into the user project, which is forbidden here.
+            repository.create(true);
+            var config = repository.getConfig();
+            config.setBoolean("core", null, "bare", false);
+            config.setString("core", null, "worktree", projectRoot.toString());
+            config.save();
+        }
+        writeExcludeFile();
         return new Git(repository);
+    }
+
+    private boolean hasHead(Git git) throws IOException {
+        return git.getRepository().resolve(Constants.HEAD) != null;
+    }
+
+    private boolean isWorkTreeClean(Git git) throws GitAPIException {
+        var status = git.status().call();
+        return status.isClean();
+    }
+
+    private TurnSnapshot latestSnapshot(Git git) throws IOException, GitAPIException {
+        for (RevCommit commit : git.log().setMaxCount(1).call()) {
+            return toSnapshot(commit);
+        }
+        return null;
     }
 
     private void writeExcludeFile() throws IOException {

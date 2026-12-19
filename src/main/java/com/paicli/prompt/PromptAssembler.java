@@ -93,8 +93,10 @@ public class PromptAssembler {
     }
 
     private static String stripToolSections(String base) {
-        String withoutTools = base.replaceFirst("(?s)\\n## Tools\\n.*?(?=\\n## Browser Policy\\n)", "\n");
-        return withoutTools.replaceFirst("(?s)\\n## Tool Policy\\n.*?(?=\\n## Browser Policy\\n)", "\n");
+        String withoutTools = base.replaceFirst(
+                "(?s)\\r?\\n## Tools\\r?\\n.*?(?=\\r?\\n## Browser Policy\\r?\\n)", "\n");
+        return withoutTools.replaceFirst(
+                "(?s)\\r?\\n## Tool Policy\\r?\\n.*?(?=\\r?\\n## Browser Policy\\r?\\n)", "\n");
     }
 
     private static String noToolsSection() {

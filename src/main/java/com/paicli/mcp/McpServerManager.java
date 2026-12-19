@@ -26,6 +26,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -77,8 +78,15 @@ public class McpServerManager implements AutoCloseable {
      * by a slow stdio/http server.
      */
     public void startAll(PrintStream progressOut, Duration maxWait) {
+        startAll(progressOut, maxWait, Set.of());
+    }
+
+    /** Starts configured servers except names explicitly reserved for lazy startup. */
+    public void startAll(PrintStream progressOut, Duration maxWait, Set<String> lazyServerNames) {
+        Set<String> excluded = lazyServerNames == null ? Set.of() : lazyServerNames;
         List<McpServer> targets = servers.values().stream()
                 .filter(server -> !server.config().isDisabled())
+                .filter(server -> !excluded.contains(server.name()))
                 .toList();
         if (targets.isEmpty()) {
             return;
@@ -489,7 +497,7 @@ public class McpServerManager implements AutoCloseable {
         try {
             return client.callToolOutput(descriptor.name(), argumentsJson);
         } catch (Exception e) {
-            return ToolOutput.text("MCP 工具调用失败 (" + descriptor.serverName() + "/" + descriptor.name() + "): "
+            return ToolOutput.failure("MCP 工具调用失败 (" + descriptor.serverName() + "/" + descriptor.name() + "): "
                     + e.getMessage());
         }
     }

@@ -92,6 +92,21 @@ class CliCommandParserTest {
         assertEquals("xfyun", xfyun.provider());
         assertNull(xfyun.model());
         assertEquals(false, xfyun.explicitModel());
+
+        Main.ModelSelection agnes = Main.resolveModelSelection("agnes-2.0-flash");
+        assertEquals("agnes", agnes.provider());
+        assertEquals("agnes-2.0-flash", agnes.model());
+        assertEquals(true, agnes.explicitModel());
+
+        Main.ModelSelection hunyuan = Main.resolveModelSelection("hunyuan");
+        assertEquals("hunyuan", hunyuan.provider());
+        assertNull(hunyuan.model());
+        assertEquals(false, hunyuan.explicitModel());
+
+        Main.ModelSelection hy4 = Main.resolveModelSelection("hy4-preview");
+        assertEquals("hunyuan", hy4.provider());
+        assertEquals("hy4-preview", hy4.model());
+        assertEquals(true, hy4.explicitModel());
     }
 
     @Test
@@ -131,6 +146,32 @@ class CliCommandParserTest {
     }
 
     @Test
+    void parsesAgnesProviderConfigUpdate() {
+        Main.ProviderConfigUpdate update = Main.parseProviderConfigUpdate(
+                "provider agnes-ai --base-url https://apihub.agnes-ai.com/v1 --api-key sk-test --model agnes-2.0-flash --default");
+
+        assertNull(update.error());
+        assertEquals("agnes", update.provider());
+        assertEquals("https://apihub.agnes-ai.com/v1", update.baseUrl());
+        assertEquals("sk-test", update.apiKey());
+        assertEquals("agnes-2.0-flash", update.model());
+        assertEquals(true, update.setDefault());
+    }
+
+    @Test
+    void parsesHunyuanProviderConfigUpdateFromHy4Alias() {
+        Main.ProviderConfigUpdate update = Main.parseProviderConfigUpdate(
+                "provider hy4 --base-url https://tokenhub.tencentmaas.com/v1 --api-key sk-test --model hy4-preview --default");
+
+        assertNull(update.error());
+        assertEquals("hunyuan", update.provider());
+        assertEquals("https://tokenhub.tencentmaas.com/v1", update.baseUrl());
+        assertEquals("sk-test", update.apiKey());
+        assertEquals("hy4-preview", update.model());
+        assertEquals(true, update.setDefault());
+    }
+
+    @Test
     void redactsApiKeyInSubmittedInput() {
         String redacted = Main.redactSensitiveInput(
                 "/config provider freellmapi --api-key sk-secret --model auto");
@@ -160,6 +201,39 @@ class CliCommandParserTest {
 
         assertEquals(CliCommandParser.CommandType.EXPORT, command.type());
         assertNull(command.payload());
+    }
+
+    @Test
+    void parsesBetterHarnessSlashCommand() {
+        CliCommandParser.ParsedCommand command = CliCommandParser.parse("/better-harness");
+
+        assertEquals(CliCommandParser.CommandType.BETTER_HARNESS, command.type());
+        assertNull(command.payload());
+    }
+
+    @Test
+    void parsesBetterHarnessOptions() {
+        CliCommandParser.ParsedCommand command =
+                CliCommandParser.parse("/better-harness quick --inline");
+
+        assertEquals(CliCommandParser.CommandType.BETTER_HARNESS, command.type());
+        assertEquals("quick --inline", command.payload());
+    }
+
+    @Test
+    void parsesWechatSlashCommand() {
+        CliCommandParser.ParsedCommand command = CliCommandParser.parse("/wechat");
+
+        assertEquals(CliCommandParser.CommandType.WECHAT, command.type());
+        assertEquals("start", command.payload());
+    }
+
+    @Test
+    void parsesWechatSlashCommandWithPayload() {
+        CliCommandParser.ParsedCommand command = CliCommandParser.parse("/wechat status");
+
+        assertEquals(CliCommandParser.CommandType.WECHAT, command.type());
+        assertEquals("status", command.payload());
     }
 
     @Test

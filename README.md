@@ -1,20 +1,21 @@
 # PaiCLI
 
-一个成熟的 Java Agent CLI 产品，对标 Claude Code
-当前进度：已完成第 16.1 期 inline 流式 TUI 形态修正、第 17 期 `LSP 诊断注入` MVP、第 18 期 `Git Side-History 快照与回滚   Git Side-History Snapshots and Rollback` MVP、第 19 期 `Prompt 分层架构` MVP、第 20 期 `异步后台任务 + Runtime API   Asynchronous Background Tasks Runtime API` MVP、第 21 期 `图片复制粘贴输入` MVP。Current progress: Completed Phase 16.1 inline streaming TUI form correction, Phase 17 LSP diagnostic injection MVP, Phase 18 Git Side-History snapshot and rollback MVP, Phase 19 Prompt layered architecture MVP, Phase 20 asynchronous background task Runtime API MVP, and Phase 21 image copy-paste input MVP.
+一个成熟的 Java Agent CLI 产品，对标 Claude Code 作者为沉默王二，从第一期的 `ReAct` 单代理循环逐步演进到第十六期的 `TUI 产品化`。
+
+当前进度：已完成第 16.1 期 inline 流式 TUI 形态修正、第 17 期 `LSP 诊断注入` MVP、第 18 期 `Git Side-History 快照与回滚` MVP、第 19 期 `Prompt 分层架构` MVP、第 20 期 `异步后台任务 + Runtime API` MVP、第 21 期 `图片复制粘贴输入` MVP、第 23 期 `微信 iLink 通道` 文本 MVP。
 
 ## 测试策略
 
-日常开发不需要每次都跑全量测试。`mvn clean package   MVN清洁包` 默认跳过测试，优先产出可手工验收的 jar；需要回归时按改动范围选择：
+日常开发不需要每次都跑全量测试。`mvn clean package` 默认跳过测试，优先产出可手工验收的 jar；需要回归时按改动范围选择：
 
-```bash   ”“bash
-# 第 16 期终端 / TUI / inline renderer 冒烟# Issue 16 Terminal / TUI / Inline Renderer Smoke Test# Issue 16 Terminal / TUI / Inline Renderer Smoke Test
+```bash
+# 第 16 期终端 / TUI / inline renderer 冒烟
 mvn test -Pphase16-smoke
 
 # 常规快速回归，跳过外部进程 / 网络超时 / 命令超时类慢测试
-mvn test -Pquick   mvn测试-快
+mvn test -Pquick
 
-# 代码搜索 deterministic golden set# Code search deterministic golden set
+# 代码搜索 deterministic golden set
 mvn test -Dtest=CodeSearchGoldenSetTest -DskipTests=false
 
 # 发版或大范围重构前再跑全量
@@ -23,13 +24,15 @@ mvn test -DskipTests=false
 
 ## 演进历程
 
-### 第一期：ReAct Agent CLI   ### Episode 1: ReAct Agent CLI
+### 第一期：ReAct Agent CLI
 
-- 单轮对话驱动的 `ReAct   反应` 循环
+- 单轮对话驱动的 `ReAct` 循环
 - 支持工具调用：读文件、写文件、列目录、文件 glob、代码 grep、执行命令、创建项目、RAG 语义辅助检索、联网搜索、MCP 动态工具
+- ReAct、Plan 单任务和 Multi-Agent SubAgent 默认不限制执行轮数，由模型在不再调用工具时自然结束；无人值守或严格成本控制场景可用 `-Dpaicli.react.hard.max.iterations=N` 显式设置上限
+- 显式轮数/Token 上限或重复调用安全阀命中后，会关闭工具并额外执行一次最佳努力收尾，明确返回部分成果、未完成项和下一步，而不是直接丢弃过程结果
 - 更适合简单任务或单步操作
 
-### 第二期：Plan-and-Execute + DAG### Phase Two: Plan-and-Execute DAG
+### 第二期：Plan-and-Execute + DAG
 
 - 在保留 `ReAct` 模式的基础上新增复杂任务规划能力
 - 支持先拆解任务，再按照依赖顺序执行
@@ -39,29 +42,29 @@ mvn test -DskipTests=false
 
 ### 第三期：Memory + 上下文工程
 
-- 短期记忆管理当前对话与工具结果
+- 每个 Agent 实例用自己的 `conversationHistory` 管理当前对话与工具结果，不再复制第二份影子短期记忆
 - 长期记忆通过 `/save <事实>` 或用户明确说“记一下 / 记住”时的 `save_memory` 保存关键事实，默认项目级作用域，跨会话复用
-- 项目级记忆通过 `PAI.md` / `.paicli/PAI.md` 启动自动注入，适合提交到仓库的团队共享规则；`PAI.local.md` / `.paicli/PAI.local.md` 只做本地覆盖Project-level memory is automatically injected upon startup via `PAI.md` / `.paicli/PAI.md`, suitable for team-shared rules committed to the repository; `PAI.local.md` / `.paicli/PAI.local.md` is used only for local overrides.
+- 项目级记忆通过 `PAI.md` / `.paicli/PAI.md` 启动自动注入，适合提交到仓库的团队共享规则；`PAI.local.md` / `.paicli/PAI.local.md` 只做本地覆盖
 - 注入给模型的相关记忆只使用长期稳定事实，不把当前轮短期对话误当成“历史记忆”
-- 对话接近预算时自动做摘要压缩
-- 新增 `/memory` 查看状态、`/memory list/search/delete/clear` 管理长期记忆、`/save` 手动保存事实；Agent 在用户明确说“记一下 / 记住”时可调用 `save_memory`- Added `/memory   /内存` to check status, and `/memory list/search/delete/clear/内存 列表/搜索/删除/清除` to manage long-term memories; `/save   /保存` allows manual saving of facts. The agent can invoke `save_memory` when the user explicitly says "remember" or "note down."
+- 对话接近预算时自动做摘要压缩；可选 Session Memory 增量摘要快速路径，不可用时回退完整对话摘要
+- 新增 `/memory` 查看状态、`/memory list/search/delete/clear` 管理长期记忆、`/save` 手动保存事实；Agent 在用户明确说“记一下 / 记住”时可调用 `save_memory`
 
 ### 第四期：RAG 检索 + 代码库理解
 
-- 代码向量化（Embedding），支持本地 Ollama 和远程 API- Code embedding, supporting both local Ollama and remote API
+- 代码向量化（Embedding），支持本地 Ollama 和远程 API
 - SQLite 持久化 + 余弦相似度语义检索
 - 代码分块（文件/类/方法粒度）与 AST 解析
-- 代码关系图谱（extends/implements/imports/calls/contains）- Code Relationship Graph (extends/implements/imports/calls/contains)
-- 新增 `/index`、`/search`、`/graph` CLI 命令- Added `/index   /索引`, `/search   /搜索`, and `/graph   /图` CLI commands
-- `search_code` 作为语义辅助检索工具；精确代码定位默认走 `glob_files` / `grep_code` / `read_file` 现用现查- `search_code` serves as a semantic-assisted retrieval tool; precise code location defaults to on-demand lookup via `glob_files`, `grep_code`, and `read_file`
+- 代码关系图谱（extends/implements/imports/calls/contains）
+- 新增 `/index`、`/search`、`/graph` CLI 命令
+- `search_code` 作为语义辅助检索工具；精确代码定位默认走 `glob_files` / `grep_code` / `read_file` 现用现查
 
-### 第五期：Multi-Agent 协作 + 角色分工Episode 5: Multi-Agent Collaboration and Role Division
+### 第五期：Multi-Agent 协作 + 角色分工
 
-- 三个角色：规划者（Planner）、执行者（Worker）、检查者（Reviewer）- Three roles: Planner, Worker, Reviewer
-- 主从架构：编排器（Orchestrator）协调子代理（SubAgent）- Master-slave architecture: The orchestrator coordinates the sub-agents
+- 三个角色：规划者（Planner）、执行者（Worker）、检查者（Reviewer）
+- 主从架构：编排器（Orchestrator）协调子代理（SubAgent）
 - 规划者拆解任务 -> 执行者执行 -> 检查者审查质量
 - 审查未通过时带反馈重试（最多 2 次），冲突自动解决
-- 新增 `/team` CLI 命令，进入多 Agent 协作模式- Added the `/team   /团队` CLI command to enter multi-agent collaboration mode
+- 新增 `/team` CLI 命令，进入多 Agent 协作模式
 
 ### 第六期：Human-in-the-Loop + 审批流
 
@@ -82,16 +85,19 @@ mvn test -DskipTests=false
 ### 第八期：多模型适配 + 运行时切换
 
 - `LlmClient` 接口抽象 + `AbstractOpenAiCompatibleClient` 模板基类
-- 内置 `GLMClient`、`DeepSeekClient`、`StepClient`、`KimiClient`、`FreeLlmApiClient` 五个瘦实现
-- `/model glm-5.1` / `/model glm-5v-turbo` 明确切 GLM 模型；`/model deepseek` / `/model step` / `/model kimi` / `/model freellmapi` 切 provider 并读取配置里的具体模型
+- 内置 `GLMClient`、`DeepSeekClient`、`StepClient`、`KimiClient`、`FreeLlmApiClient`、`AgnesClient` 六个瘦实现
+- `/model glm-5.1` / `/model glm-5v-turbo` 明确切 GLM 模型；`/model deepseek` / `/model step` / `/model kimi` / `/model freellmapi` / `/model agnes` 切 provider 并读取配置里的具体模型
 - 配置持久化到 `~/.paicli/config.json`，API Key 可从配置、环境变量或 `.env` 读取
+- OpenAI-compatible provider 共用有限重试：`408` / `429` / 可恢复 `5xx` 与瞬时连接故障默认总尝试 3 次，采用指数退避 + jitter 并读取 `Retry-After`；确定性 `4xx` 直接失败。SSE 尚未交付输出时可安全重发，已经流给终端的半截内容不会自动重放
 
 ### 第九期：联网能力 + Web 工具
 
 - `web_search` 抽象成 `SearchProvider` 接口，内置三个实现：智谱 Web Search（默认，与 GLM 共用 Key，0.01–0.05 元/次）、SerpAPI（国际通用付费）、SearXNG（开源自托管免费）
-- `web_fetch` 新工具：URL → OkHttp 抓取 → Jsoup 解析 → 简易 readability → Markdown 正文
-- 当当前模型是 `step-3.7-flash*` 且自动/显式 `step_search` 远程 server 已就绪时，内置 `web_search` / `web_fetch` 会优先走 StepSearch MCP；未就绪或调用失败时自动回退到原 provider。
-- ReAct 对“最新/当前/今天/今年/2026/趋势/新闻/版本”等时效性问题会先做一次 `web_search` 预检并注入本轮上下文，避免模型在工具可用时误说无法实时搜索；用户明确不要联网时跳过。
+- `web_fetch` 新工具：有可信来源的 URL → OkHttp 抓取 → Jsoup 解析 → 简易 readability → Markdown 正文
+- 联网不再对“最新/当前/今天/趋势/新闻/版本”等关键词做自动 freshness 预检。顶层用户输入只是标题、主题或摘录而没有任务目标时，PaiCLI 会先询问用户，本轮不调用工具；用户明确要求不要联网时始终优先遵从。
+- 模型不得根据标题猜测 URL。明确要求查找但没有 URL 时先 `web_search`；`web_fetch` 和浏览器导航只接受用户实际提交的顶层原文（不含 `@path` / MCP resource 展开正文）中的 URL，或当前执行分支由搜索 provider 返回的结构化 `discoveredUrls`。搜索正文/snippet/query 回显/错误提示、`web_fetch` 正文、浏览器结果和普通文件/命令输出里的链接不会自动取得访问授权；StepSearch MCP 的非结构化结果文本也不会生成 URL 凭据。
+- 运行时 `TurnToolPolicy` 覆盖 ReAct / Plan / Team，并在 StepSearch、内置 Web provider 和 MCP / Chrome 路由之前校验顶层意图与 URL 来源；Plan 审阅补充会重建策略。并行任务/worker 不共享新发现的 URL，只有 DAG 中声明的后继依赖会继承前置分支的类型化 `web_search` URL 凭据，不从任务回复文本重新抽取。grounded URL 先只开放导航，成功导航只建立当前页读取上下文，页面读取不扩充 URL 授权；点击/填写等交互需顶层原文明确授权。shared Chrome 状态跨轮读取，非 PaiCLI 创建的标签页只在用户明确要求时开放只读，不能由 Agent 导航、改写或关闭；导航工具返回的全量标签页清单会在回灌模型前裁掉。被拒绝的调用不能靠切换工具绕过。
+- 当前模型是 `step-3.7-flash*` 且自动/显式 `step_search` 远程 server 已就绪时，通过 `TurnToolPolicy` 后的内置 `web_search` / `web_fetch` 会优先走 StepSearch MCP；未就绪或调用失败时自动回退到原 provider。
 - 默认安全策略：屏蔽 `file://` / 内网 / loopback；30 秒超时；5MB 响应上限；每分钟 30 次限流
 - 边界明确：SPA / 防爬墙站点会返回空正文 + 已知边界提示，Agent 会 fallback 到浏览器 MCP 路线
 
@@ -112,9 +118,11 @@ mvn test -DskipTests=false
 ### 第十二期：长上下文工程
 
 - `LlmClient` 声明模型能力：`maxContextWindow()`、`supportsPromptCaching()`、`promptCacheMode()`
-- GLM-5.1 默认 200k window，DeepSeek V4 默认 1M window，StepFun 默认 256k window，Kimi K2.6 默认 256k window，FreeLLMAPI 默认按 128k 保守预算
+- GLM-5.1 默认 200k window，DeepSeek V4 默认 1M window，Agnes 2.0 Flash 默认 1M window，StepFun 默认 256k window，Kimi K2.6 默认 256k window，FreeLLMAPI 默认按 128k 保守预算
 - `AgentBudget` 按当前模型动态计算预算，默认 `80% * maxContextWindow`，仍可用系统属性覆盖
-- short / balanced / long 三种上下文模式：长上下文模式跳过摘要压缩，语义检索 topK 可提升到 20
+- 上下文预算按模型 window 连续派生：所有窗口都保留自动压缩，较大窗口可启用更多 MCP resource 索引能力
+- ReAct、Plan task 和 Team worker 共用统一执行内核，工具事实会以结构化上下文状态保留；Team 步骤先做确定性 verifier，再决定是否调用 reviewer
+- RAG 语义检索对中小索引使用有界内存向量缓存和 Top-K 堆，大索引保持有界内存扫描；配置文件中显式设置的 `temperature` / `maxTokens` 会实际进入 provider 请求
 - `search_code` 未显式传 `top_k` 时按上下文模式自适应；默认代码定位仍优先实时 grep/read
 - 长上下文模式下自动把 MCP resources 的 URI / 描述索引注入 system prompt，不自动注入正文
 - inline 模式下 Token / cached input tokens / 估算成本 / 耗时进入底部状态栏，避免占用正文输出区
@@ -126,8 +134,8 @@ mvn test -DskipTests=false
 - `~/.paicli/mcp.json` 不存在时启动自动创建模板，默认使用 `--isolated=true` 临时浏览器 profile
 - 用于处理 SPA / JS 渲染 / 防爬墙 / 表单交互页面；微信公众号文章、知乎专栏、推特、小红书等 `web_fetch` 失败站点会引导走浏览器 MCP
 - HITL 的“全部放行”支持 MCP server 维度，连续浏览器操作可对 `chrome-devtools` 一次确认
-- `image` 类型结果会作为图片输入附加到下一轮；文本 fallback 仍保留，用于日志、人类可读摘要和 API 不接受图片时的上下文
-- MCP initialize 默认超时为 60 秒；CLI 首屏默认最多等待 8 秒，超时后先进入交互，未完成的 server 保持 `starting` 并在后台继续启动，可用 `/mcp` 和 `/mcp logs <name>` 追踪
+- `image` 类型结果会作为图片输入附加到下一轮；文本 fallback 仍保留，用于日志、人类可读摘要，以及 DeepSeek 等不接受图片块的 provider 自动降级上下文
+- MCP initialize 默认超时为 60 秒；CLI 首屏默认最多等待 8 秒。`chrome-devtools` 默认按需启动，其余未完成的 server 保持 `starting` 并在后台继续启动，可用 `/mcp` 和 `/mcp logs <name>` 追踪
 
 ### 第十四期：CDP 会话复用 + 登录态访问
 
@@ -155,20 +163,42 @@ mvn test -DskipTests=false
 
 设计意图：从「写工具」演进到「打包专家手册」。当工具堆成山（PaiCLI 当前内置 9 个 + MCP 60+ 工具），用 Skill 给 LLM 一份按场景展开的"专家手册"，比往 system prompt 里塞更多规则更可扩展。
 
+### Better Harness 原生审计
+
+PaiCLI 内置 `better-harness` Skill 和 `/better-harness` 命令，用于审查编码 Agent 外层工作流，而不只是最终代码 diff。实现基于 QoderAI Better Harness 的 Agent Work Loop 方法，并针对 PaiCLI 的 Java 运行时、`ConversationLedger`、`PAI.md`、Skill、MCP 与 HITL 资产做了原生适配，不依赖 Node。
+
+- `/better-harness` 或 `/better-harness normal`：正常深度审查，生成持久化报告
+- `/better-harness quick`：缩小项目摘录和候选 finding 上限，快速建立基线
+- `/better-harness --inline`：只在当前终端输出，不创建报告文件
+- 三路证据保持独立：当前会话脱敏元数据、Project Harness、Agent Customize
+- 三路 evidence specialist 并行运行且不暴露工具，lead 只基于三个结果做最终定级和归并
+- 运行期间展示 5 个确定性工作单元、三路审查完成数、当前阶段、累计耗时和 ESC 取消提示，不再用静态等待或估算进度冒充真实完成度
+- 终端报告统一经过 PaiCLI Markdown 渲染器，标题、强调、列表、表格和代码块按当前终端宽度显示，不直接打印 Markdown 源码标记
+- 默认不读取消息正文、reasoning、工具参数/结果、Memory 正文、用户目录资产或其他 provider
+- 持久化输出位于 `.paicli/better-harness/<run-id>/`：`report.md`、`report.html`、`findings.json`
+- 一次报告只能证明当前机制和观测证据，不能单独证明工作流已经因修复而改善；效果需要后续可比较 Task Episode
+
+### LLM-as-a-Judge 离线评测核心
+
+`com.paicli.eval` 提供可独立调用的 Rubric 评分和 Pairwise 双向对比组件。Judge 只返回逐维分数与证据，总分、权重和通过阈值由 Java 确定性计算；Pairwise 会交换 A/B 位置复评，前后不一致时降级为 `TIE`，用于暴露位置偏见。
+
+当前交付是 Java 核心库和单元测试，不是 `/eval` 命令，也不会自动读取可能包含敏感内容的原始会话账本。数据集加载、批量 Runner、报告持久化、Judge 人工校准和真实业务指标仍需基于具体评测任务补齐。使用示例与边界见 [`docs/llm-as-a-judge.md`](docs/llm-as-a-judge.md)。
+
 ### 第十六期：TUI 产品化（v16.1 形态修正后：双形态可切换）
 
 v16.1 抽出 `Renderer` 接口 + 三个实现：
 
 | 形态 | 启用方式 | 视觉风格 |
 |---|---|---|
-| **inline 流式 TUI**（默认） | 直接运行 / `PAICLI_RENDERER=inline` | Claude Code / Qoder 风格：π 主题彩色开屏、主屏直出、transcript 当前位置的 `* ` 输入提示、JLine `Status` 托管的底部 dock（YOLO/HITL、MCP、Skill、model、ctx、token、cwd；ctx 是当前上下文估算，in/out/cache 是调用统计）、右侧输入提示、行内可折叠工具块（`Read 3 files (ctrl+o to expand)`）、行内 git diff、HITL 单字符 `[y/n/a/s/m]` 提示 |
+| **inline 流式 TUI**（默认） | 直接运行 / `PAICLI_RENDERER=inline` | Claude Code / Qoder 风格：π 主题彩色开屏、主屏直出、transcript 当前位置的 `* ` 输入提示、JLine `Status` 托管的底部 dock（YOLO/HITL、MCP、Skill、model、ctx、token、cwd 等关键字段带克制彩色高亮；ctx 是当前上下文估算，in/out/cache 是调用统计）、右侧输入提示、行内可折叠工具块（`Read 3 files (ctrl+o to expand)`）、行内 git diff、HITL 单字符 `[y/n/a/s/m]` 提示 |
 | **lanterna 全屏 TUI** | `PAICLI_RENDERER=lanterna`（或兼容旧 `PAICLI_TUI=true`） | v16 三栏全屏：文件树 + 对话流 + 状态栏 + 底部输入栏，HITL 模态弹窗 |
 | **plain 兜底** | `PAICLI_RENDERER=plain` | 纯 println，无折叠 / 状态栏，等价 v15 行为 |
 
 - 三种形态共享同一套 `Agent` / `ToolRegistry` / `MemoryManager` / MCP server / SkillRegistry / HITL handler，不创建孤立空会话
 - 普通输入走 ReAct；`/plan <任务>` 走 Plan-and-Execute；`/team <任务>` 走 Multi-Agent；`/cancel` 可取消运行中任务
-- 通用命令：`/clear`、`/context`、`/memory`、`/memory clear`、`/save <事实>`、`/export`、`/hitl`、`/hitl on`、`/hitl off`、`/config`、`/exit`
-- 对话历史保存到 `~/.paicli/history/session_*.jsonl`
+- 通用命令：`/clear`、`/context`、`/memory`、`/memory clear`、`/save <事实>`、`/export`、`/better-harness`、`/hitl`、`/hitl on`、`/hitl off`、`/config`、`/exit`
+- Lanterna 的展示快照保存到 `~/.paicli/history/session_*.jsonl`
+- 原始会话账本独立保存到 `~/.paicli/history/raw/session-*.jsonl`：默认 CLI 的 ReAct / Plan / Team 共享同一个 append-only 文件，system、user、assistant、tool_call、tool_result 都保留完整 `LlmClient.Message`（含 reasoning、工具参数/结果和图片 payload）。`/clear` 和上下文压缩只改模型发送视图，不改写旧账本；POSIX 下目录为 0700、文件为 0600。账本可能包含敏感内容，请勿提交或随意分享
 - 兼容旧设置：`PAICLI_TUI=true` 自动映射为 `PAICLI_RENDERER=lanterna`（已 deprecated）
 - `PAICLI_NO_STATUSBAR=true` 在 inline 模式下禁用 JLine 底部 dock（不适合 ANSI 光标控制的终端）
 - `NO_COLOR=1` 禁用所有 ANSI 颜色，保留布局
@@ -184,7 +214,7 @@ v16.1 抽出 `Renderer` 接口 + 三个实现：
 
 ### 第十八期：Git Side-History 快照与回滚（MVP）
 
-- 每个 ReAct / Plan / Team turn 开始前创建 `pre-turn` 快照，结束后异步创建 `post-turn` 快照
+- 每个 ReAct / Plan / Team turn 会在工作区有变化时创建 `pre-turn` 快照，结束后异步创建 `post-turn` 快照；干净工作区复用最近快照，避免重复扫描
 - 快照仓库使用 JGit 纯 Java 实现，默认位于 `~/.paicli/snapshots/<project_hash>/<worktree_hash>/.git`，不写用户项目 `.git`
 - `/snapshot` 查看最近快照，`/snapshot status` 查看配置与 side-git 目录，`/snapshot clean` 清理当前项目快照目录
 - `/restore <N>` 恢复到最近第 N 个 `pre-turn` 快照；恢复前会先创建 `pre-restore` 快照
@@ -214,16 +244,28 @@ v16.1 抽出 `Renderer` 接口 + 三个实现：
 ### 第二十一期：图片复制粘贴输入（MVP）
 
 - `LlmClient.Message` 支持 `ContentPart`，包括 `text`、`image_base64`、`image_url`
-- 请求体在含图片时输出带图片块的 content array，纯文本仍保持 string content
-- `LlmClient` 公共接口不做图片能力声明；输入层只负责读取、压缩、附加图片，provider API 负责最终接收或返回错误
+- 请求体在含图片且 provider 支持图片输入时输出带图片块的 content array，纯文本仍保持 string content
+- `LlmClient` 公共接口用 `supportsImageInput()` 声明图片能力；DeepSeek 等文本 provider 会把图片块替换成文本提示，避免 `image_url` 进入不支持多模态的 API 请求体
 - GLM 套餐用户可通过 `/model glm-5v-turbo` 切换到 GLM-5V-Turbo 多模态模型，再用 Ctrl+V 或 `@image:` 输入图片；本地 base64 图片会按智谱格式写入 `image_url.url`
-- MCP `image` content 会保留 base64 与 `mimeType`，在 ReAct / Plan / SubAgent 工具结果后作为图片 user message 回灌
+- MCP `image` content 会保留 base64 与 `mimeType`，在 ReAct / Plan / SubAgent 工具结果后作为图片 user message 回灌；当前 provider 不支持图片输入时，请求序列化层会自动省略图片 payload 并保留文本提示
 - 用户可通过 `@image:file:///abs/path.png`、`@image:/abs/path.png` 或 `@image:relative/path.png` 引用本地图片
 - 本地图片和 MCP 图片都会按 Claude Code 同类策略预处理：不是 OCR 成文本，而是压缩 / 缩放后作为图片块发送；带 alpha 的 PNG 会铺白底重编码；额外注入来源、尺寸和坐标映射元信息
 - 本地 `@image:` 消息会要求模型优先分析本轮图片；除非用户明确要求结合历史，历史对话和历史工具结果不能替代当前图片内容
 - 新一轮 ReAct / SubAgent 任务开始前会省略历史 image payload，仅保留文本元信息，避免旧截图反复进入上下文；模型 `reasoning_content` 默认只写日志 / 展示，DeepSeek V4 / Kimi thinking tool-call 续轮会按 provider 协议带回上一轮 assistant reasoning
 - DeepSeek 流式调用默认使用 HTTP/1.1，规避部分 HTTP/2 网关长 SSE 响应被重置导致的 `stream was reset: INTERNAL_ERROR`
 - 当前边界：不做视频 / 音频、图像生成、TUI sixel 图片预览
+
+### 第二十三期：微信 iLink 通道（文本 MVP）
+
+- 新增进程级入口：`paicli wechat setup`、`paicli wechat start`、`paicli wechat status`、`paicli wechat daemon start|stop|restart|status|logs`
+- 新增交互式入口：在 PaiCLI 主界面输入 `/wechat` 可扫码绑定并在当前进程后台启动微信通道；`/wechat setup` 重新扫码绑定，`/wechat status` 查看状态，`/wechat stop` 停止通道
+- 默认不开启微信通道；用户必须主动执行 `setup` 并扫码确认完成绑定
+- 支持在 Warp / iTerm2 / WezTerm 等兼容终端内直接显示 260px PNG 二维码；不支持终端图片协议时回退为字符二维码和链接
+- 微信侧使用 iLink `getupdates` 长轮询收消息、`sendmessage` 分片回消息，不依赖 SSE；这是独立通道，不是 Skill，也不是 Runtime API
+- 运行时只接受绑定用户私聊；普通消息单并发排队，`/help`、`/status`、`/pause`、`/resume`、`/stop` 走队列外控制路径
+- 微信侧用户消息会回显到 PaiCLI 终端 transcript；PaiCLI 终端继续显示 thinking / 工具调用过程，微信侧只接收 assistant 正文。iLink 协议层仍是 `text_item.text` 文本消息，没有显式 Markdown parse mode；PaiCLI 会保留 ClawBot 稳定支持的 Markdown 子集（列表、引用、粗体、行内代码、真实代码块），把标题转成粗体标题、把表格转成移动端更稳的键值/列表，并过滤图片 Markdown / H5-H6 / 中文斜体等兼容性差的标记；非代码类 fenced block（流程说明、长中文箭头链）会解包并换行，避免微信侧出现横向滚动代码块。iLink 不提供真正 SSE 或改单条消息能力。
+- 微信通道使用非交互式默认拒绝策略：只读工具默认允许，`write_file` / `create_project` 继续受 workspace PathGuard 限制，`execute_command` 必须精确命中命令白名单，`mcp__*` 必须命中 MCP 白名单，`revert_turn` 和浏览器会话切换默认拒绝
+- 当前文本 MVP 会保留图片 / 文件消息的媒体元数据提示，但 CDN 下载解密、图片块输入和 `/send` 文件推送仍待后续媒体链路补齐
 
 ### 第六期 HITL 增强（路径围栏 / 命令快速拒绝 / 操作审计）
 
@@ -277,8 +319,9 @@ Tips for getting started:
 
 ### 第三期
 
-- 🧠 短期记忆、长期记忆与相关记忆检索
-- 📦 长对话摘要压缩与 Token 预算管理
+- 🧠 Agent conversationHistory 短期上下文、长期记忆与相关记忆检索
+- 📦 Session Memory 快速压缩、完整摘要回退与 Token 预算管理
+- 📚 原始 system/user/assistant/tool 消息 append-only 落盘，压缩与 `/clear` 不改写历史账本
 - 🧮 长上下文动态预算、prompt cache 可见化与成本估算
 - 💾 `/memory` 与 `/save` 记忆管理入口
 
@@ -312,7 +355,7 @@ Tips for getting started:
 
 ### 第八期
 
-- 🔄 GLM-5.1、GLM-5V-Turbo、DeepSeek V4、阶跃星辰 StepFun、Kimi K2.6 与 FreeLLMAPI 多模型，`/model glm-5.1` / `/model glm-5v-turbo` 明确切 GLM 模型，`/model deepseek` / `/model step` / `/model kimi` / `/model freellmapi` 读取配置模型
+- 🔄 GLM-5.1、GLM-5V-Turbo、DeepSeek V4、阶跃星辰 StepFun、Kimi K2.6、FreeLLMAPI 与 Agnes 2.0 Flash 多模型，`/model glm-5.1` / `/model glm-5v-turbo` 明确切 GLM 模型，`/model deepseek` / `/model step` / `/model kimi` / `/model freellmapi` / `/model agnes` 读取配置模型
 - 🧱 `LlmClient` 接口 + 模板方法基类，新增 provider 只需 ~20 行
 - 💾 默认模型持久化到 `~/.paicli/config.json`
 
@@ -335,7 +378,7 @@ Tips for getting started:
 
 ### 1. 配置 API Key
 
-复制 `.env.example` 为 `.env`，并填入你的 GLM、DeepSeek、StepFun、Kimi 或 FreeLLMAPI API Key：
+复制 `.env.example` 为 `.env`，并填入你的 GLM、DeepSeek、StepFun、Kimi、FreeLLMAPI 或 Agnes API Key：
 
 ```bash
 cp .env.example .env
@@ -356,6 +399,10 @@ export KIMI_MODEL=kimi-k2.6
 export FREELLMAPI_API_KEY=your_freellmapi_unified_key_here
 export FREELLMAPI_BASE_URL=http://localhost:5173/v1
 export FREELLMAPI_MODEL=auto
+# 或
+export AGNES_API_KEY=your_agnes_api_key_here
+export AGNES_MODEL=agnes-2.0-flash
+export AGNES_BASE_URL=https://apihub.agnes-ai.com/v1
 ```
 
 也可以在 PaiCLI 内用命令写入 `~/.paicli/config.json`，不会覆盖 Kimi 配置：
@@ -363,10 +410,13 @@ export FREELLMAPI_MODEL=auto
 ```text
 /config provider freellmapi --base-url http://localhost:5173/v1 --api-key <key> --model auto
 /model freellmapi
+/config provider agnes --api-key <key> --model agnes-2.0-flash --default
+/model agnes
 ```
 
 长期记忆默认保存在用户目录下的 `~/.paicli/memory/long_term_memory.json`。
 长期记忆只保存显式保存意图下的稳定事实：`/save <事实>`，或用户在自然语言里明确说“记一下 / 记住 / 以后记得”时由 Agent 调用 `save_memory`。默认保存为当前项目作用域；跨项目通用偏好可用 `/save --global <事实>` 或 `save_memory(scope=global)`。它不应包含一次性任务请求或临时文件名/目录名。
+重复记忆只会在相同 `type + scope + project` 域内合并：先规范化 Unicode 宽窄、大小写、空白和普通标点，再保守识别少量中文语法助词差异。数字、代码符号或实质内容不同的事实不会被自动覆盖；当前仍不提供事实冲突消解，冲突条目可通过 `/memory list` 审计后显式删除。
 可用 `/memory list` 查看长期记忆，`/memory search <关键词>` 搜索当前项目可见记忆，`/memory delete <id>` 删除单条记忆。
 
 项目级记忆使用 Markdown 文件维护，和 `/save` 的长期记忆分工不同：
@@ -377,7 +427,7 @@ export FREELLMAPI_MODEL=auto
 - `@relative/path.md`：在 `PAI.md` 中导入项目根内的相对文件；越靠后的文件越接近本地覆盖，优先级越高。
 
 可用 `/init` 为当前项目生成一份短 `PAI.md`。该命令默认不覆盖已有文件；确认需要重建时使用 `/init --force`。
-代码索引默认保存在 `~/.paicli/rag/codebase.db`。
+代码索引默认保存在 `~/.paicli/rag/codebase.db`。索引维护文件级 manifest，只对新增或变化文件重新分块和 embedding。
 调试日志默认滚动写入 `~/.paicli/logs/paicli.log`，旧日志会按保留天数和总容量自动清理。
 ReAct / Plan task / SubAgent / Planner 的模型 `reasoning_content` 会以 `LLM reasoning [...]` 形式写入该日志，便于排查模型为什么选择某个工具或路径。
 
@@ -411,7 +461,7 @@ PAICLI_LOG_TOTAL_SIZE_CAP=100MB
 
 ### 2. 可选：配置 MCP server
 
-MCP 子系统默认开启。`~/.paicli/mcp.json` 不存在时，PaiCLI 会自动创建默认 chrome-devtools 配置：
+MCP 子系统默认开启。普通 MCP server 在启动期初始化，`chrome-devtools` 保持按需启动。`~/.paicli/mcp.json` 不存在时，PaiCLI 会自动创建默认 chrome-devtools 配置：
 
 ```json
 {
@@ -610,8 +660,8 @@ I
 - `execute_command` - 在当前项目目录执行短时 Shell 命令（默认 60 秒超时，黑名单拦截破坏性命令）
 - `create_project` - 创建项目结构（java/python/node）
 - `search_code` - 语义检索代码库（自然语言查询，适合作为模糊语义或常规搜索无果时的辅助）
-- `web_search` - 搜索互联网获取实时信息
-- `web_fetch` - 抓取已知 URL 并提取正文 Markdown
+- `web_search` - 在用户目标明确且需要联网时搜索互联网信息
+- `web_fetch` - 抓取当前顶层用户原文提供或本执行分支成功 `web_search` 结果发现的 URL，并提取正文 Markdown
 - `revert_turn` - 恢复到最近第 N 个 pre-turn 快照（走 HITL 与审计）
 - `mcp__{server}__{tool}` - MCP server 动态提供的外部工具
 - `mcp__{server}__list_resources` / `mcp__{server}__read_resource` - 支持 resources 的 MCP server 自动注册的虚拟工具
@@ -622,6 +672,19 @@ I
 
 ## 命令
 
+进程级入口：
+
+- `paicli wechat setup` - 绑定微信 iLink 通道，选择 workspace 并完成扫码确认
+- `paicli wechat start` - 前台启动微信通道
+- `paicli wechat status` - 查看绑定状态和 daemon pid
+- `paicli wechat daemon start|stop|restart|status|logs` - 管理本机微信通道后台进程
+
+交互式斜杠命令：
+
+- `/wechat` - 扫码绑定并启动微信 iLink 通道；已绑定时直接启动
+- `/wechat setup` - 重新扫码绑定并启动微信通道
+- `/wechat status` - 查看当前 PaiCLI 进程内微信通道状态
+- `/wechat stop` - 停止当前 PaiCLI 进程内微信通道
 - `/plan` - 下一条任务使用 Plan-and-Execute 模式
 - `/plan <任务>` - 直接用 Plan-and-Execute 模式执行这条任务
 - `/team` - 下一条任务使用 Multi-Agent 协作模式
@@ -652,10 +715,11 @@ I
 - `save_memory` - Agent 内置工具，仅在用户明确要求保存长期偏好或稳定事实时调用；默认 `scope=project`，跨项目通用偏好才用 `scope=global`
 - `/init` - 生成精简项目级记忆 `PAI.md`；已存在时不覆盖，`/init --force` 可重写
 - `/export` - 导出当前 ReAct 会话对话记录为 Markdown（包含完整 system prompt），写入 `~/.paicli/exports/session-*.md`
+- `/better-harness [quick|normal] [--inline]` - 审查当前项目的 AI 编码工作流；默认在 `.paicli/better-harness/` 生成 Markdown、HTML 和 findings JSON
 - `/index [路径]` - 索引代码库（默认当前目录）
 - `/search <查询>` - 语义检索代码（RAG 辅助路径）
 - `/graph <类名>` - 查看代码关系图谱
-- `/clear` - 清空当前对话历史、短期记忆、待注入 Skill 上下文和上一轮检索记忆注入；长期记忆保留
+- `/clear` - 清空当前 ReAct 对话历史、Session Memory 预计算状态、待注入 Skill 上下文和上一轮检索记忆注入；长期记忆保留
 - `/exit` / `/quit` - 退出程序
 
 ## 运行效果
@@ -707,7 +771,7 @@ Tips for getting started:
 
 ## 技术栈
 
-- Java 17
+- Java 25
 - Maven
 - GLM-5.1 API
 - OkHttp
@@ -737,16 +801,20 @@ src/main/java/com/paicli
 │   ├── DeepSeekClient.java     # DeepSeek API 客户端
 │   ├── StepClient.java         # 阶跃星辰 StepFun API 客户端
 │   ├── KimiClient.java         # Kimi / Moonshot API 客户端
-│   └── FreeLlmApiClient.java   # 本地 FreeLLMAPI OpenAI-compatible 网关客户端
+│   ├── FreeLlmApiClient.java   # 本地 FreeLLMAPI OpenAI-compatible 网关客户端
+│   └── AgnesClient.java        # Agnes AI OpenAI-compatible 客户端
 ├── context/
-│   ├── ContextMode.java        # short / balanced / long 模式
+│   ├── ContextMode.java        # 旧模式名兼容枚举
 │   ├── ContextProfile.java     # 模型窗口与上下文策略
 │   └── TokenUsageFormatter.java # Token / cache / 成本展示
+├── history/
+│   └── ConversationLedger.java # 原始会话 append-only JSONL 账本
 ├── memory/
 │   ├── MemoryEntry.java        # 记忆条目
-│   ├── ConversationMemory.java # 短期记忆
 │   ├── LongTermMemory.java     # 长期记忆
-│   ├── ContextCompressor.java  # 上下文压缩
+│   ├── SessionMemoryCompactor.java # 增量会话摘要快速压缩
+│   ├── ConversationHistoryCompactor.java # 完整对话摘要回退
+│   ├── AutoCompactionManager.java # 双路径自动压缩协调
 │   ├── TokenBudget.java        # Token 预算管理
 │   ├── MemoryRetriever.java    # 记忆检索
 │   └── MemoryManager.java      # 记忆门面类

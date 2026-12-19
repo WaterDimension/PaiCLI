@@ -2,10 +2,12 @@ package com.paicli.agent;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.paicli.history.ConversationLedger;
 import com.paicli.llm.LlmClient;
 import com.paicli.memory.MemoryManager;
 import com.paicli.runtime.CancellationContext;
 import com.paicli.tool.ToolRegistry;
+import com.paicli.tool.TurnToolPolicy;
 import com.paicli.util.AnsiStyle;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Agent 编排器 - Multi-Agent 系统的"主"
@@ -51,6 +54,7 @@ public class AgentOrchestrator {
     private final MemoryManager memoryManager;
     private final ToolRegistry toolRegistry;
     private final PrintStream out;
+    private ConversationLedger conversationLedger = ConversationLedger.disabled();
     private Supplier<String> externalContextSupplier = () -> "";
 
     // 执行步骤的数据结构（package-private 供测试访问）
@@ -90,10 +94,6 @@ public class AgentOrchestrator {
         this(llmClient, toolRegistry, memoryManager, System.out);
     }
 
-    /*
-        保存llmClient、 工具注册表和记忆管理器的引用，初始化规划者、执行者和检查者子代理。
-        创建 1 个 planner、2 个 workers、1 个 reviewer
-     */
     public AgentOrchestrator(LlmClient llmClient, ToolRegistry toolRegistry,
                              MemoryManager memoryManager, PrintStream out) {
         this.llmClient = llmClient;
@@ -136,14 +136,40 @@ public class AgentOrchestrator {
         reviewer.setSkillContextBuffer(skillContextBuffer);
     }
 
+    public void setConversationLedger(ConversationLedger conversationLedger) {
+        this.conversationLedger = conversationLedger == null
+                ? ConversationLedger.disabled()
+                : conversationLedger;
+        planner.setConversationLedger(this.conversationLedger);
+        workers.forEach(worker -> worker.setConversationLedger(this.conversationLedger));
+        reviewer.setConversationLedger(this.conversationLedger);
+    }
+
     /**
      * 运行多 Agent 协作任务
      */
     public String run(String userInput) {
+        return run(userInput, userInput);
+    }
+
+    /** Use submittedUserInput for policy decisions and userInput for expanded task context. */
+    public String run(String userInput, String submittedUserInput) {
         log.info("Multi-Agent run started: inputLength={}", userInput == null ? 0 : userInput.length());
-        // 添加用户信息到短期记忆，供后续子代理调用
-        memoryManager.addUserMessage(userInput);
+        TurnToolPolicy turnToolPolicy = TurnToolPolicy.fromUserInput(
+                submittedUserInput,
+                toolRegistry.isSharedBrowserSession(),
+                toolRegistry.hasAgentOwnedCurrentBrowserPage());
+        planner.setTurnToolPolicy(turnToolPolicy);
+        workers.forEach(worker -> worker.setTurnToolPolicy(turnToolPolicy));
+        reviewer.setTurnToolPolicy(turnToolPolicy);
+        conversationLedger.appendMessage(
+                "team",
+                "orchestrator",
+                "user_input",
+                LlmClient.Message.user(userInput));
         if (CancellationContext.isCancelled()) {
+            conversationLedger.appendEvent(
+                    "run_cancelled", "team", "orchestrator", "before_planning", Map.of());
             return "⏹️ 已取消当前多 Agent 任务。";
         }
 
@@ -153,15 +179,12 @@ public class AgentOrchestrator {
 
         AgentMessage planMessage = AgentMessage.task("orchestrator",
                 "请为以下任务制定执行计划：\n" + userInput);
-        AgentMessage planResult = planner.execute(planMessage, out);  //ReAct循环
-        planner.clearHistory();  //清空 planner 的 conversationHistory （保留 system prompt），这样下次再执行不会携带上一次的对话
-
-        //取消检查
+        AgentMessage planResult = planner.execute(planMessage, out);
+        planner.clearHistory();
         if (CancellationContext.isCancelled()) {
             return "⏹️ 已取消当前多 Agent 任务。";
         }
 
-        //失败处理
         if (planResult.type() == AgentMessage.Type.ERROR) {
             return "❌ 规划阶段失败，规划者 LLM 调用出错：" + planResult.content();
         }
@@ -169,60 +192,53 @@ public class AgentOrchestrator {
             return "❌ 规划失败：规划者未能生成有效计划";
         }
 
-        // 2. 解析计划: JSON → ExecutionStep 列表
+        // 2. 解析计划
         List<ExecutionStep> steps = parsePlan(planResult.content());
         if (steps.isEmpty()) {
             return "❌ 规划失败：无法解析执行计划\n原始输出:\n" + planResult.content();
         }
-        //steps = [step_1(PENDING), step_2(PENDING), step_3(PENDING)]
 
-        // 2.1 打印执行计划
         out.println(AnsiStyle.heading("📋 执行计划"));
         out.println(summarizeSteps(steps) + "\n");
-        /*
-            📋 执行计划
-            ⏳ [step_1] 读取 index.html (依赖: 无)
-            ⏳ [step_2] 修改标题 (依赖: step_1)
-            ⏳ [step_3] 验证修改 (依赖: step_2)
-        */
+
         // 3. 执行阶段：按依赖顺序分配给执行者
         out.println(AnsiStyle.heading("⚡ 第二阶段：执行"));
-        Map<String, Integer> retryCount = new ConcurrentHashMap<>();  //保证多线程安全
-        int singleStepCursor = 0;  // 轮询计数器，均匀分配任务到两个 Worker 
+        Map<String, Integer> retryCount = new ConcurrentHashMap<>();
+        Map<String, TurnToolPolicy.TrustedUrlContext> stepTrustedUrls = new ConcurrentHashMap<>();
+        int singleStepCursor = 0;
         int batchIndex = 0;
 
         while (true) {
             if (CancellationContext.isCancelled()) {
                 return "⏹️ 已取消当前多 Agent 任务。";
             }
-            // 关键：找出当前可执行的步骤（状态为 PENDING 且所有依赖已完成）--拓扑排序的"贪心"版本
             List<ExecutionStep> executable = getExecutableSteps(steps);
             if (executable.isEmpty()) {
-                break;  // 全部完成或全被阻塞
+                break;
             }
             batchIndex++;
 
-            // 串行 vs 并行分支
-
-            // 1. 串行分支
             if (executable.size() == 1) {
-                // 单步批次：直接串行流式输出，保持实时打字观感（让 Worker 的 ReAct 输出 直接流式写入终端）
+                // 单步批次：直接串行流式输出，保持实时打字观感
                 ExecutionStep step = executable.get(0);
-                SubAgent worker = workers.get(singleStepCursor % workers.size());  //轮询分配 Worker0/1
+                SubAgent worker = workers.get(singleStepCursor % workers.size());
                 singleStepCursor++;
-                String context = buildStepContext(steps, step);  //把已完成的前置步骤结果拼成上下文
-                runStep(step, steps, retryCount, worker, reviewer, context, out); //执行（Worker 执行 → Reviewer 审查 → 可能重试）
+                List<TurnToolPolicy.TrustedUrlContext> dependencyUrls = dependencyTrustedUrls(
+                        step, stepTrustedUrls);
+                TurnToolPolicy stepPolicy = turnToolPolicy.forkWithTrustedUrls(dependencyUrls);
+                String context = buildStepContext(steps, step, dependencyUrls);
+                runStep(step, steps, retryCount, worker, reviewer, context, out,
+                        stepPolicy, stepTrustedUrls);
                 worker.clearHistory();
             } else {
-                // 2. 并行分支（线程池，缓冲输出，按顺序 flush）
                 // 多步批次：真正并行执行，每步用独立的 PrintStream 缓冲，完成后按 step_id 顺序 flush
                 out.println("⚡ 批次 #" + batchIndex + "：" + executable.size()
                         + " 个独立步骤并行执行（最多 " + workers.size() + " 个并发 Worker）\n");
-                runBatchParallel(executable, steps, retryCount);  //两个 Worker 同时干不同的步骤
+                runBatchParallel(executable, steps, retryCount, turnToolPolicy, stepTrustedUrls);
             }
         }
 
-        // 处理因前置失败而无法执行的残留步骤（显式提示用户）
+        // 5. 处理因前置失败而无法执行的残留步骤（显式提示用户）
         for (ExecutionStep step : steps) {
             if (step.status() == StepStatus.PENDING) {
                 out.println("⏭️ 步骤 [" + step.id() + "] 因前置步骤失败被跳过: " + step.description());
@@ -231,7 +247,11 @@ public class AgentOrchestrator {
 
         // 6. 汇总结果
         String finalResult = buildFinalResult(steps);
-        memoryManager.addAssistantMessage("[多Agent结果] " + finalResult);
+        conversationLedger.appendMessage(
+                "team",
+                "orchestrator",
+                "run_result",
+                LlmClient.Message.assistant(finalResult));
 
         return finalResult;
     }
@@ -241,15 +261,13 @@ public class AgentOrchestrator {
      */
     List<ExecutionStep> parsePlan(String planJson) {
         try {
-            // 1.清理 JSON 字符串中的 ```json``` 格式，可能的格式错误（如空格、换行符等）
-            String cleaned = planJson.replaceAll("```json\\s*", "") //大模型输出经常带代码块标记 json
+            String cleaned = planJson.replaceAll("```json\\s*", "")
                     .replaceAll("```\\s*", "")
                     .trim();
 
-            // 2. 解析json
             JsonNode root = mapper.readTree(cleaned);
-            JsonNode stepsNode = root.path("steps");  // 先找 "steps"
-            // 如果没有，尝试 "tasks"（兼容 Plan-and-Execute 格式）
+            JsonNode stepsNode = root.path("steps");
+
             if (!stepsNode.isArray() || stepsNode.isEmpty()) {
                 // 尝试 "tasks" 字段（兼容 Plan-and-Execute 的格式）
                 stepsNode = root.path("tasks");
@@ -264,7 +282,7 @@ public class AgentOrchestrator {
             Map<String, String> idMapping = new HashMap<>();
             int stepIndex = 1;
 
-            // 第一遍：创建步骤（重编号:原始 JSON 的 id 可能是 "1" 、 "step1" ，统一改成 "step_1" 、 "step_2" ...）。）
+            // 第一遍：创建步骤（重编号）
             for (JsonNode stepNode : stepsNode) {
                 String originalId = stepNode.path("id").asText();
                 String newId = "step_" + stepIndex++;
@@ -275,7 +293,7 @@ public class AgentOrchestrator {
                 steps.add(ExecutionStep.pending(newId, description, type, new ArrayList<>()));
             }
 
-            // 第二遍：建立依赖.例如原始 JSON 说 step_2 依赖 "1" ，变成依赖 "step_1" 。
+            // 第二遍：建立依赖
             stepIndex = 1;
             for (JsonNode stepNode : stepsNode) {
                 String newId = "step_" + stepIndex++;
@@ -283,7 +301,6 @@ public class AgentOrchestrator {
                 if (depsNode.isArray()) {
                     List<String> deps = new ArrayList<>();
                     for (JsonNode dep : depsNode) {
-                        // 关键：把原始 ID "1" 映射为 "step_1"（map没有，就默认用1）
                         String mapped = idMapping.getOrDefault(dep.asText(), dep.asText());
                         deps.add(mapped);
                     }
@@ -308,13 +325,11 @@ public class AgentOrchestrator {
      * 获取当前可执行的步骤（依赖已全部完成）
      */
     List<ExecutionStep> getExecutableSteps(List<ExecutionStep> steps) {
-        // 1. 建立状态映射表
         Map<String, StepStatus> statusMap = new HashMap<>();
         for (ExecutionStep step : steps) {
             statusMap.put(step.id(), step.status());
         }
 
-        // 2. 筛选：状态为 PENDING 且所有依赖已完成
         return steps.stream()
                 .filter(step -> step.status() == StepStatus.PENDING)
                 .filter(step -> step.dependencies().stream()
@@ -417,7 +432,6 @@ public class AgentOrchestrator {
         return toolRegistry;
     }
 
-    // 因为 ExecutionStep 是 record （不可变对象），不能用 step.setStatus(COMPLETED) 修改。所以每次都是创建一个 新的 record 实例 替换掉旧的：
     private synchronized void updateStep(List<ExecutionStep> steps, String stepId, ExecutionStep updated) {
         for (int i = 0; i < steps.size(); i++) {
             if (steps.get(i).id().equals(stepId)) {
@@ -429,45 +443,42 @@ public class AgentOrchestrator {
 
     /**
      * 并行执行一批相互独立的步骤。
-     * @param batch 待执行的步骤批次，每个步骤状态为 PENDING 且所有依赖已完成
-     * @param steps 所有步骤列表，用于构建上下文和更新执行状态
-     * @param retryCount 重试计数映射，用于记录每个步骤的重试次数
+     *
      * 每个步骤获取一个 Worker（池化，避免同一 Worker 被两个步骤并发占用），同时创建独立的 Reviewer 实例，
      * 流式输出写入步骤本地的 ByteArrayOutputStream；所有任务完成后按 step_id 顺序将缓冲区 flush 到 stdout。
      */
     private void runBatchParallel(List<ExecutionStep> batch, List<ExecutionStep> steps,
-                                  Map<String, Integer> retryCount) {
-        // 并行度 = 最少(步骤数, Worker 数) >= 2
+                                  Map<String, Integer> retryCount,
+                                  TurnToolPolicy turnToolPolicy,
+                                  Map<String, TurnToolPolicy.TrustedUrlContext> stepTrustedUrls) {
         int parallelism = Math.min(batch.size(), workers.size());
         ExecutorService executor = Executors.newFixedThreadPool(parallelism, r -> {
             Thread t = new Thread(r, "paicli-multi-agent");
             t.setDaemon(true);
             return t;
         });
-        // Worker 池：用 BlockingQueue 保证同一 Worker 不会被两个步骤同时占用
         BlockingQueue<SubAgent> workerPool = new LinkedBlockingQueue<>(workers);
-
-        // 每个步骤独立输出缓冲区， 避免多线程写乱
         Map<String, ByteArrayOutputStream> buffers = new ConcurrentHashMap<>();
         List<Future<?>> futures = new ArrayList<>();
 
-        // 提交所有task到线程池
         for (ExecutionStep step : batch) {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             buffers.put(step.id(), baos);
             PrintStream stepOut = new PrintStream(baos, true, StandardCharsets.UTF_8);
-            String context = buildStepContext(steps, step);
+            List<TurnToolPolicy.TrustedUrlContext> dependencyUrls = dependencyTrustedUrls(
+                    step, stepTrustedUrls);
+            TurnToolPolicy stepPolicy = turnToolPolicy.forkWithTrustedUrls(dependencyUrls);
+            String context = buildStepContext(steps, step, dependencyUrls);
 
-            // executor.submit(runnable) 会立刻返回一个 Future 对象
             futures.add(executor.submit(() -> {
-                SubAgent worker = null;     //取一个空闲Worker
-
-                // 每个并行任务内部，每次都新建一个独立的 Reviewer
-                SubAgent localReviewer = new SubAgent(      //创建独立Reviewer实例
+                SubAgent worker = null;
+                SubAgent localReviewer = new SubAgent(
                         "reviewer-" + step.id(), AgentRole.REVIEWER, llmClient, toolRegistry);
+                localReviewer.setConversationLedger(conversationLedger);
                 try {
-                    worker = workerPool.take();  //BlockingQueue.take() 在队列为空时会 自动阻塞等待
-                    runStep(step, steps, retryCount, worker, localReviewer, context, stepOut);
+                    worker = workerPool.take();
+                    runStep(step, steps, retryCount, worker, localReviewer, context, stepOut,
+                            stepPolicy, stepTrustedUrls);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     updateStep(steps, step.id(), step.withFailed("并行执行被中断"));
@@ -479,17 +490,17 @@ public class AgentOrchestrator {
                 } finally {
                     if (worker != null) {
                         worker.clearHistory();
-                        workerPool.offer(worker);        //用完放回
+                        workerPool.offer(worker);
                     }
                     stepOut.flush();
                 }
                 return null;
             }));
         }
-         // 等待全部完成
+
         for (Future<?> f : futures) {
             try {
-                f.get();   // ← 阻塞等待，直到这个任务完成
+                f.get();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 log.warn("Batch wait interrupted");
@@ -517,12 +528,22 @@ public class AgentOrchestrator {
     private void runStep(ExecutionStep step, List<ExecutionStep> steps,
                          Map<String, Integer> retryCount,
                          SubAgent worker, SubAgent reviewer, String context,
-                         PrintStream out) {
-        out.println("🛠️ " + worker.getName() + " 执行步骤 [" + step.id() + "]: " + step.description());
-        // NOTE 注意：step 是 steps 列表中的引用副本（record 是不可变的），
-        // 所以不能 step = step.withResult(...) 直接改，必须通过 updateStep 替换列表中的元素
+                         PrintStream out, TurnToolPolicy stepPolicy,
+                         Map<String, TurnToolPolicy.TrustedUrlContext> stepTrustedUrls) {
+        try {
+            runStepWithPolicy(step, steps, retryCount, worker, reviewer, context, out,
+                    stepPolicy, stepTrustedUrls);
+        } finally {
+            stepPolicy.releaseBrowserLease();
+        }
+    }
 
-        // ── 取消检查 → FAILED ──
+    private void runStepWithPolicy(ExecutionStep step, List<ExecutionStep> steps,
+                                   Map<String, Integer> retryCount,
+                                   SubAgent worker, SubAgent reviewer, String context,
+                                   PrintStream out, TurnToolPolicy stepPolicy,
+                                   Map<String, TurnToolPolicy.TrustedUrlContext> stepTrustedUrls) {
+        out.println("🛠️ " + worker.getName() + " 执行步骤 [" + step.id() + "]: " + step.description());
         if (CancellationContext.isCancelled()) {
             updateStep(steps, step.id(), step.withFailed("用户取消"));
             out.println("⏹️ 步骤 [" + step.id() + "] 已取消\n");
@@ -530,35 +551,47 @@ public class AgentOrchestrator {
         }
 
         AgentMessage taskMsg = AgentMessage.task("orchestrator", step.description());
-        AgentMessage result = worker.executeWithContext(taskMsg, context, out);
+        AgentMessage result = worker.executeWithContext(taskMsg, context, out, stepPolicy);
         if (CancellationContext.isCancelled()) {
             updateStep(steps, step.id(), step.withFailed("用户取消"));
             out.println("⏹️ 步骤 [" + step.id() + "] 已取消\n");
             return;
         }
 
-        // ── LLM 调用失败 → FAILED ──
         if (result.type() == AgentMessage.Type.ERROR) {
             updateStep(steps, step.id(), step.withFailed(result.content()));
             out.println("❌ 步骤 [" + step.id() + "] 执行失败：" + result.content() + "\n");
             return;
         }
-        // ── 空结果 → FAILED ──
         if (result.content() == null || result.content().isBlank()) {
             updateStep(steps, step.id(), step.withFailed("执行结果为空"));
             out.println("❌ 步骤 [" + step.id() + "] 执行失败：结果为空\n");
             return;
         }
 
+        DeterministicVerifier.Result deterministic = DeterministicVerifier.verify(
+                step.description(), result.content());
+        if (deterministic.applicable()) {
+            if (deterministic.passed()) {
+                markStepCompleted(steps, step, result.content(), stepPolicy, stepTrustedUrls);
+                out.println("✅ 步骤 [" + step.id() + "] 确定性验证通过："
+                        + deterministic.reason() + "\n");
+            } else {
+                updateStep(steps, step.id(), step.withFailed(deterministic.reason()));
+                out.println("❌ 步骤 [" + step.id() + "] 确定性验证失败："
+                        + deterministic.reason() + "\n");
+            }
+            return;
+        }
+
         out.println("🔍 " + reviewer.getName() + " 正在审查步骤 [" + step.id() + "] 的结果...");
-        // ── 审查阶段 ──
         AgentMessage reviewResult = reviewer.review(step.description(), result.content(), out);
         reviewer.clearHistory();
 
         if (reviewResult.type() == AgentMessage.Type.ERROR) {
             log.warn("Reviewer failed for step {}: {}", step.id(), reviewResult.content());
             out.println("⚠️ 步骤 [" + step.id() + "] 审查阶段 LLM 调用失败，保留当前执行结果\n");
-            updateStep(steps, step.id(), step.withResult(result.content()));
+            markStepCompleted(steps, step, result.content(), stepPolicy, stepTrustedUrls);
             return;
         }
 
@@ -566,7 +599,7 @@ public class AgentOrchestrator {
         String acceptedResult = result.content();
 
         if (approved) {
-            updateStep(steps, step.id(), step.withResult(acceptedResult));  // 改 PENDING → COMPLETED ✅
+            markStepCompleted(steps, step, acceptedResult, stepPolicy, stepTrustedUrls);
             out.println("✅ 步骤 [" + step.id() + "] 审查通过\n");
             return;
         }
@@ -582,7 +615,8 @@ public class AgentOrchestrator {
             out.println("   反馈: " + issues + "\n");
 
             String feedbackContext = context + "\n\n之前的执行结果被审查拒绝，原因：\n" + issues;
-            AgentMessage retryResult = worker.executeWithContext(taskMsg, feedbackContext, out);
+            AgentMessage retryResult = worker.executeWithContext(
+                    taskMsg, feedbackContext, out, stepPolicy);
             if (retryResult.type() == AgentMessage.Type.ERROR) {
                 log.warn("Step {} retry {} failed at LLM layer: {}", step.id(), retries, retryResult.content());
                 issues = "重试时 LLM 调用失败：" + retryResult.content();
@@ -612,7 +646,7 @@ public class AgentOrchestrator {
             issues = parseReviewIssues(retryReview.content());
         }
 
-        updateStep(steps, step.id(), step.withResult(acceptedResult));
+        markStepCompleted(steps, step, acceptedResult, stepPolicy, stepTrustedUrls);
         if (approved) {
             out.println("✅ 步骤 [" + step.id() + "] 重试后审查通过\n");
         } else {
@@ -620,18 +654,12 @@ public class AgentOrchestrator {
         }
     }
 
-    /*
-        @param steps 执行步骤列表
-        @param currentStep 当前执行步骤
-        @return 完成的前置步骤结果上下文
-        用于 Worker 执行时的 ReAct 输入，保持实时打字观感
-    */
-    private String buildStepContext(List<ExecutionStep> steps, ExecutionStep currentStep) {
+    private String buildStepContext(List<ExecutionStep> steps, ExecutionStep currentStep,
+                                    List<TurnToolPolicy.TrustedUrlContext> dependencyUrls) {
         StringBuilder context = new StringBuilder();
         context.append("总任务上下文：\n");
 
         for (ExecutionStep step : steps) {
-            // 如果当前步骤currentStep依赖于该步骤，且该步骤已完成，则拼接上下文
             if (step.status() == StepStatus.COMPLETED && currentStep.dependencies().contains(step.id())) {
                 context.append("已完成的依赖步骤 [").append(step.id()).append("]: ")
                         .append(step.description()).append("\n");
@@ -645,13 +673,36 @@ public class AgentOrchestrator {
             }
         }
 
+        Set<String> trustedDependencyUrls = dependencyUrls.stream()
+                .flatMap(contextItem -> contextItem.urls().stream())
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        if (!trustedDependencyUrls.isEmpty()) {
+            context.append("依赖分支经 web_search 验证的 URL（可供当前步骤抓取/导航）：\n");
+            trustedDependencyUrls.forEach(url -> context.append("- ").append(url).append("\n"));
+            context.append("\n");
+        }
+
         return context.toString();
     }
 
-    /*
-        @param steps 执行步骤列表
-        @return 执行计划摘要
-    */
+    private static List<TurnToolPolicy.TrustedUrlContext> dependencyTrustedUrls(
+            ExecutionStep step,
+            Map<String, TurnToolPolicy.TrustedUrlContext> stepTrustedUrls) {
+        return step.dependencies().stream()
+                .map(stepTrustedUrls::get)
+                .filter(Objects::nonNull)
+                .toList();
+    }
+
+    private void markStepCompleted(List<ExecutionStep> steps,
+                                   ExecutionStep step,
+                                   String result,
+                                   TurnToolPolicy stepPolicy,
+                                   Map<String, TurnToolPolicy.TrustedUrlContext> stepTrustedUrls) {
+        updateStep(steps, step.id(), step.withResult(result));
+        stepTrustedUrls.put(step.id(), stepPolicy.trustedUrlContext());
+    }
+
     private String summarizeSteps(List<ExecutionStep> steps) {
         StringBuilder sb = new StringBuilder();
         for (ExecutionStep step : steps) {

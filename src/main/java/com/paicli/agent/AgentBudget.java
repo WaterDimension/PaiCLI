@@ -16,37 +16,40 @@ import java.util.Locale;
  *
  * 1. Token 预算：累计 input + output token 超过阈值后强制收尾（**默认无限**，仅显式配置时生效）
  * 2. 停滞检测：连续 N 次工具调用使用完全相同的工具名 + 参数，判定为死循环
- * 3. 硬轮数兜底：累计迭代轮数超过 hardMaxIterations，作为兜底防御
+ * 3. 可选硬轮数兜底：只有显式配置 hardMaxIterations 时才限制迭代轮数
  *
  * 这三个条件按"先到先触发"判定，任何一个命中都会让循环结束。
  *
  * 配置读取顺序（以 {@link #fromSystemProperties()} 为准）：
  * 1. 系统属性：{@code paicli.react.token.budget} / {@code paicli.react.stagnation.window} /
  *    {@code paicli.react.hard.max.iterations}
- * 2. 默认值：token 预算 = Integer.MAX_VALUE（实质不限）/ 连续 3 次相同工具调用 / 50 轮
+ * 2. 默认值：token 预算 = Integer.MAX_VALUE（实质不限）/ 连续 3 次相同工具调用 / 不限制轮数
  *
  * 设计取舍：长上下文模型（GLM-5.1 200k / DeepSeek V4 1M）配合套餐用户的"无限 token"诉求，
  * 默认不再以 80% × window 为硬限——让 LLM 自然停在它该停的地方。需要严格成本控制的
  * 场景（CI / 自动化批跑）通过 {@code -Dpaicli.react.token.budget=N} 显式启用。
- * 死循环防护交给 stagnation 检测和 hardMaxIterations 两道兜底。
+ * 默认死循环防护交给 stagnation 检测；无人值守、CI 或严格成本控制场景可显式配置
+ * hardMaxIterations。显式预算命中后，调用方应禁用工具并执行一次最佳努力收尾，
+ * 而不是丢弃已经完成的工作。
  */
 public class AgentBudget {
 
     public enum ExitReason {
-        WITHIN_BUDGET,    // 还没触发兜底，可以继续
-        TOKEN_BUDGET_EXCEEDED, //token 超预算了
-        STAGNATION_DETECTED,  //疑似死循环
-        HARD_ITERATION_LIMIT  //达到最大轮数
+        WITHIN_BUDGET,
+        TOKEN_BUDGET_EXCEEDED,
+        STAGNATION_DETECTED,
+        HARD_ITERATION_LIMIT
     }
 
-    private static final int DEFAULT_STAGNATION_WINDOW = 3;  //工具调用最大次数
-    private static final int DEFAULT_HARD_MAX_ITERATIONS = 50;  //agent 最大迭代轮数
+    private static final int DEFAULT_STAGNATION_WINDOW = 3;
+    public static final int UNLIMITED_ITERATIONS = Integer.MAX_VALUE;
+    private static final int DEFAULT_HARD_MAX_ITERATIONS = UNLIMITED_ITERATIONS;
 
-    private final int tokenBudget;  //token 硬预算
-    private final int stagnationWindow;  // 连续多少轮重复才算停滞
+    private final int tokenBudget;
+    private final int stagnationWindow;
     private final int hardMaxIterations;
 
-    private final Deque<String> recentToolSignatures = new ArrayDeque<>();  // 滑动窗口：最近几轮工具调用的"工具名 + 参数"签名，用于停滞检测
+    private final Deque<String> recentToolSignatures = new ArrayDeque<>();
     private int iteration;
     private int totalInputTokens;
     private int totalOutputTokens;
@@ -72,19 +75,15 @@ public class AgentBudget {
         return fromLlmClient(null);
     }
 
-    /**
-     *  创建预算对象
-     * @param llmClient
-     * @return
-     */
     public static AgentBudget fromLlmClient(LlmClient llmClient) {
         // ContextProfile 仍按 80% × window 计算 agentTokenBudget，用于 /context 与 token stats 的"软提示"显示；
-        // 但 AgentBudget 的硬限默认走 Integer.MAX_VALUE，避免长上下文 + 套餐用户被预算墙卡住。
-        // 显式 -Dpaicli.react.token.budget=N 仍可启用硬预算，覆盖默认。
+        // AgentBudget 默认不限制轮数，避免长上下文 + 套餐用户被固定轮数墙卡住。
+        // 显式 -Dpaicli.react.token.budget=N / -Dpaicli.react.hard.max.iterations=N
+        // 仍可为无人值守或成本敏感场景启用硬预算。
         return new AgentBudget(
-                readIntProperty("paicli.react.token.budget", Integer.MAX_VALUE),  // tokenBudget
-                readIntProperty("paicli.react.stagnation.window", DEFAULT_STAGNATION_WINDOW),  // stagnationWindow
-                readIntProperty("paicli.react.hard.max.iterations", DEFAULT_HARD_MAX_ITERATIONS) //hardMaxIterations
+                readIntProperty("paicli.react.token.budget", Integer.MAX_VALUE),
+                readIntProperty("paicli.react.stagnation.window", DEFAULT_STAGNATION_WINDOW),
+                readIntProperty("paicli.react.hard.max.iterations", DEFAULT_HARD_MAX_ITERATIONS)
         );
     }
 
@@ -93,7 +92,6 @@ public class AgentBudget {
         return ++iteration;
     }
 
-    /** 记录本轮的token消耗（以及可选的 cached input token 数），累计到总量中。*/
     public void recordTokens(int inputTokens, int outputTokens) {
         recordTokens(inputTokens, outputTokens, 0);
     }
@@ -105,46 +103,35 @@ public class AgentBudget {
     }
 
     /**
-     * 记录本轮工具调用签名并判断： 是否重复调用工具。
+     * 记录本轮工具调用签名并判断是否进入停滞。
      *
      * 停滞条件：最近 stagnationWindow 轮的"工具名 + 参数"完全相同；
      * 一旦判定为停滞，状态会保持，后续 {@link #check()} 会返回 STAGNATION_DETECTED。
      */
     public void recordToolCalls(List<LlmClient.ToolCall> toolCalls) {
-        // 1. 如果本轮没有工具调用，清空最近工具记录
         if (toolCalls == null || toolCalls.isEmpty()) {
             recentToolSignatures.clear();
             return;
         }
-        // 2. 如果有工具调用，把本轮工具调用转成 signature
         String signature = signatureOf(toolCalls);
-        recentToolSignatures.addLast(signature);  // 加入滑动窗口
-
-        // 3.队列只保留最近 stagnationWindow 个
+        recentToolSignatures.addLast(signature);
         while (recentToolSignatures.size() > stagnationWindow) {
             recentToolSignatures.removeFirst();
         }
-
-        // 4. 如果最近 N 个 signature 完全一样，标记 stagnant = true
         if (recentToolSignatures.size() == stagnationWindow) {
-            String first = recentToolSignatures.peekFirst();  //取出第一个元素
-            stagnant = recentToolSignatures.stream().allMatch(sig -> sig.equals(first)); //连续三次触发停滞
+            String first = recentToolSignatures.peekFirst();
+            stagnant = recentToolSignatures.stream().allMatch(sig -> sig.equals(first));
         }
     }
 
-    /**
-     * 1.先查工具是否重复调用
-     * 2.再查token是否超预算
-     * 4.都没有继续运行
-     */
     public ExitReason check() {
         if (stagnant) {
-            return ExitReason.STAGNATION_DETECTED;  //优先触发
+            return ExitReason.STAGNATION_DETECTED;
         }
         if (totalInputTokens + totalOutputTokens >= tokenBudget) {
             return ExitReason.TOKEN_BUDGET_EXCEEDED;
         }
-        if (iteration >= hardMaxIterations) {
+        if (hasHardIterationLimit() && iteration >= hardMaxIterations) {
             return ExitReason.HARD_ITERATION_LIMIT;
         }
         return ExitReason.WITHIN_BUDGET;
@@ -174,49 +161,52 @@ public class AgentBudget {
         return hardMaxIterations;
     }
 
+    public boolean hasHardIterationLimit() {
+        return hardMaxIterations != UNLIMITED_ITERATIONS;
+    }
+
     public int stagnationWindow() {
         return stagnationWindow;
     }
 
-    // 生成用户可读提示
     public String describeExit(ExitReason reason) {
         return switch (reason) {
             case WITHIN_BUDGET -> "未触发兜底条件";
             case TOKEN_BUDGET_EXCEEDED -> String.format(Locale.ROOT,
-                    "Token 预算已用尽（%d / %d），任务被强制收尾",
+                    "Token 预算已用尽（%d / %d），将停止工具执行并收尾",
                     totalInputTokens + totalOutputTokens, tokenBudget);
             case STAGNATION_DETECTED -> String.format(Locale.ROOT,
-                    "检测到连续 %d 轮重复的工具调用，疑似死循环，已强制收尾",
+                    "检测到连续 %d 轮重复的工具调用，疑似死循环，将停止工具执行并收尾",
                     stagnationWindow);
             case HARD_ITERATION_LIMIT -> String.format(Locale.ROOT,
-                    "达到硬轮数上限（%d），已强制收尾", hardMaxIterations);
+                    "达到显式硬轮数上限（%d），将停止工具执行并收尾", hardMaxIterations);
         };
     }
 
     /**
-     * 把一轮中的工具调用列表转换成一个字符串签名，用于停滞检测。
-     * @param toolCalls
-     * @return
+     * 构造预算命中后的单次无工具收尾指令。调用方必须在这次请求中传入空工具列表，
+     * 防止模型再次进入工具循环。
      */
+    public String finalizationInstruction(ExitReason reason) {
+        return "执行预算安全阀已触发：" + describeExit(reason) + "。\n"
+                + "不要再调用任何工具。请只基于当前会话和已有工具结果，给出最佳努力的部分完成结果。\n"
+                + "必须明确说明：1. 已完成；2. 已验证；3. 未完成或阻塞；4. 建议下一步。\n"
+                + "不得声称任务已经全部完成。";
+    }
+
     private static String signatureOf(List<LlmClient.ToolCall> toolCalls) {
         StringBuilder sb = new StringBuilder();
         for (LlmClient.ToolCall tc : toolCalls) {
-            sb.append(tc.function().name()).append('|').append(tc.function().arguments()).append(';');  //eg: read_file|{"path":"src/pom.xml"};
+            sb.append(tc.function().name()).append('|').append(tc.function().arguments()).append(';');
         }
         return sb.toString();
     }
 
-
     private static int readIntProperty(String key, int defaultValue) {
-        // 1. 获取：尝试从 JVM 系统属性中获取该 key 的值
         String raw = System.getProperty(key);
-
-        // 2. 判空：如果值不存在 (null) 或为空字符串 ("")，直接返回默认值
         if (raw == null || raw.isBlank()) {
             return defaultValue;
         }
-
-        // 3. 转换与校验
         try {
             int parsed = Integer.parseInt(raw.trim());
             return parsed > 0 ? parsed : defaultValue;

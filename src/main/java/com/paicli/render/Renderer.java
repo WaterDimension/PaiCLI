@@ -42,6 +42,11 @@ public interface Renderer extends AutoCloseable {
         return false;
     }
 
+    /** 当前渲染器是否应该把 reasoning/thinking 内容展示给用户。 */
+    default boolean rendersReasoning() {
+        return true;
+    }
+
     /** 开始显示模型思考面板。plain renderer 保持 no-op，继续用正文流式输出。 */
     default void beginThinking(String label) {
     }
@@ -54,6 +59,14 @@ public interface Renderer extends AutoCloseable {
     default void endThinking() {
     }
 
+    /** 追加 assistant 正文 delta。普通终端渲染器忽略；远程通道可用它做正文分片推送。 */
+    default void appendAssistantContentDelta(String delta) {
+    }
+
+    /** assistant 正文流结束。普通终端渲染器忽略；远程通道可用它 flush 剩余正文。 */
+    default void finishAssistantContent() {
+    }
+
     /** 当前渲染器是否支持通用临时活动面板。 */
     default boolean supportsActivityPanel() {
         return supportsThinkingPanel();
@@ -64,6 +77,24 @@ public interface Renderer extends AutoCloseable {
         beginThinking(label);
         if (detail != null && !detail.isBlank()) {
             appendThinking(detail);
+        }
+    }
+
+    /**
+     * 开始通用活动面板，并声明任务是否可由用户取消。
+     *
+     * <p>旧渲染器可忽略 cancelable，继续使用原活动面板行为。
+     */
+    default void beginActivity(String label, String detail, boolean cancelable) {
+        beginActivity(label, detail);
+    }
+
+    /**
+     * 更新活动面板中的当前阶段和确定性进度，不重置累计耗时。
+     */
+    default void updateActivity(String detail, int completed, int total) {
+        if (detail != null && !detail.isBlank()) {
+            appendThinking("\n" + detail);
         }
     }
 

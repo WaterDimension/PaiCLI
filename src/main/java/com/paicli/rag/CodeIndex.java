@@ -4,6 +4,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
@@ -14,6 +16,7 @@ import java.util.List;
  */
 public class CodeIndex {
     private static final Logger log = LoggerFactory.getLogger(CodeIndex.class);
+    private static final String CHUNKER_VERSION = "java-ast-v1-text-v1";
     private final EmbeddingClient embeddingClient;
     private final CodeChunker chunker;
     private final CodeAnalyzer analyzer;
@@ -68,44 +71,45 @@ public class CodeIndex {
         collectFiles(root, filesToIndex);
         emit("📁 发现 " + filesToIndex.size() + " 个文件待索引");
 
-        List<VectorStore.CodeChunkEntry> entries = new ArrayList<>();
-        List<CodeRelation> allRelations = new ArrayList<>();
-
         int processed = 0;
         int total = filesToIndex.size();
-
-        for (Path file : filesToIndex) {
-            processed++;
-            if (processed % 10 == 0 || processed == total) {
-                emit(String.format("   进度: %d/%d (%s)", processed, total, file.getFileName()));
-            }
-
-            try {
-                // 1. 分块
-                List<CodeChunk> chunks = chunker.chunkFile(file);
-
-                // 2. 生成 Embedding 并组装条目
-                for (CodeChunk chunk : chunks) {
-                    float[] embedding = embeddingClient.embed(chunk.toEmbeddingText());
-                    entries.add(new VectorStore.CodeChunkEntry(chunk, embedding));
-                }
-
-                // 3. 分析关系（仅 Java 文件）
-                if (file.toString().endsWith(".java")) {
-                    allRelations.addAll(analyzer.analyzeFile(file));
-                }
-            } catch (Exception e) {
-                String message = "   ⚠️ 索引失败: " + file + " - " + e.getMessage();
-                emit(message);
-                log.warn("code index failed for file {}", file, e);
-            }
-        }
-
-        // 4. 持久化到 SQLite
+        String embeddingKey = embeddingClient.getProvider() + ":" + embeddingClient.getModel();
         try (VectorStore store = new VectorStore(root.toString())) {
-            store.clearProject();
-            store.insertChunks(entries);
-            store.insertRelations(allRelations);
+            List<String> currentFiles = new ArrayList<>();
+            for (Path file : filesToIndex) {
+                processed++;
+                if (processed % 10 == 0 || processed == total) {
+                    emit(String.format("   进度: %d/%d (%s)", processed, total, file.getFileName()));
+                }
+
+                String filePath = file.toAbsolutePath().normalize().toString();
+                currentFiles.add(filePath);
+                try {
+                    String contentHash = sha256(file);
+                    if (store.isFileCurrent(filePath, contentHash, embeddingKey, CHUNKER_VERSION)) {
+                        continue;
+                    }
+
+                    // Parse and embed before replacing the previous version so
+                    // a transient failure keeps the last known-good index.
+                    List<CodeChunk> chunks = chunker.chunkFile(file);
+                    List<VectorStore.CodeChunkEntry> entries = new ArrayList<>(chunks.size());
+                    for (CodeChunk chunk : chunks) {
+                        entries.add(new VectorStore.CodeChunkEntry(
+                                chunk, embeddingClient.embed(chunk.toEmbeddingText())));
+                    }
+                    List<CodeRelation> relations = file.toString().endsWith(".java")
+                            ? analyzer.analyzeFile(file)
+                            : List.of();
+                    store.replaceFile(filePath, entries, relations, contentHash,
+                            embeddingKey, CHUNKER_VERSION);
+                } catch (Exception e) {
+                    String message = "   ⚠️ 索引失败: " + file + " - " + e.getMessage();
+                    emit(message);
+                    log.warn("code index failed for file {}", file, e);
+                }
+            }
+            store.removeMissingFiles(currentFiles);
 
             VectorStore.IndexStats stats = store.getStats();
             String msg = String.format("索引完成：%d 个代码块，%d 条关系", stats.chunkCount(), stats.relationCount());
@@ -174,4 +178,26 @@ public class CodeIndex {
     }
 
     public record IndexResult(int chunkCount, int relationCount, String message) {}
+
+    private static String sha256(Path file) throws IOException {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (var input = Files.newInputStream(file)) {
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = input.read(buffer)) >= 0) {
+                    if (read > 0) {
+                        digest.update(buffer, 0, read);
+                    }
+                }
+            }
+            StringBuilder hex = new StringBuilder(64);
+            for (byte value : digest.digest()) {
+                hex.append(String.format("%02x", value));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 不可用", e);
+        }
+    }
 }

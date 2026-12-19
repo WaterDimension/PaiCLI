@@ -59,4 +59,21 @@ class SideGitManagerTest {
         assertEquals(SnapshotPhase.POST_TURN, all.get(0).phase());
         assertEquals(SnapshotPhase.PRE_TURN, all.get(1).phase());
     }
+
+    @Test
+    void keepsProjectGitPointerUntouchedAndSkipsCleanDuplicateSnapshots() throws Exception {
+        Path project = tempDir.resolve("project");
+        Path snapshots = tempDir.resolve("snapshots");
+        Files.createDirectories(project);
+        Path gitPointer = project.resolve(".git");
+        Files.writeString(gitPointer, "gitdir: C:/original/gitdir");
+
+        SideGitManager manager = new SideGitManager(project,
+                new SnapshotConfig(true, snapshots, 50, List.of(".git", "target")));
+        manager.preTurnSnapshot("turn-1", "before task");
+        manager.postTurnSnapshot("turn-1", "after task");
+
+        assertEquals("gitdir: C:/original/gitdir", Files.readString(gitPointer));
+        assertEquals(1, manager.listSnapshots(10).size());
+    }
 }
